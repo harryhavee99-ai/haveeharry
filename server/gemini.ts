@@ -80,21 +80,80 @@ function parseJsonSafely<T>(rawText: string | undefined, fallback: T): T {
   }
 }
 
-let transcribeCooldownUntil = 0;
+const modelCooldownUntil = new Map<string, number>();
 
-function extractRetryDelayMs(msg: string, fallbackMs: number): number {
+function extractRawRetryDelaySeconds(msg: string): number | null {
   const retryField = msg.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
   if (retryField) {
-    return Math.min(90_000, Math.ceil(Number(retryField[1]) * 1000) + 1500);
+    return Number(retryField[1]);
   }
-  const pleaseRetry = msg.match(/retry in\s+(\d+(?:\.\d+)?)s/i);
+  const pleaseRetry = msg.match(/retry in\s+(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s/i);
   if (pleaseRetry) {
-    return Math.min(90_000, Math.ceil(Number(pleaseRetry[1]) * 1000) + 1500);
+    const hrs = Number(pleaseRetry[1] || 0);
+    const mins = Number(pleaseRetry[2] || 0);
+    const secs = Number(pleaseRetry[3] || 0);
+    return hrs * 3600 + mins * 60 + secs;
+  }
+  return null;
+}
+
+function extractRetryDelayMs(msg: string, fallbackMs: number): number {
+  const secs = extractRawRetryDelaySeconds(msg);
+  if (secs !== null && Number.isFinite(secs) && secs > 0) {
+    return Math.min(25_000, Math.ceil(secs * 1000) + 1000);
   }
   return fallbackMs;
 }
 
-async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 4): Promise<T> {
+function isDailyQuotaOrLongCooldownError(msg: string): boolean {
+  if (
+    msg.includes('GenerateRequestsPerDay') ||
+    msg.includes('requests per day') ||
+    msg.includes('PerDayPerProject')
+  ) {
+    return true;
+  }
+  const secs = extractRawRetryDelaySeconds(msg);
+  return secs !== null && secs > 65;
+}
+
+function isModelAvailable(modelName: string): boolean {
+  const until = modelCooldownUntil.get(modelName) ?? 0;
+  return Date.now() >= until;
+}
+
+function recordModelCooldown(modelName: string, err: unknown): void {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (isDailyQuotaOrLongCooldownError(msg)) {
+    const rawSecs = extractRawRetryDelaySeconds(msg) ?? 1800;
+    const cooldownMs = Math.min(3_600_000, Math.max(300_000, Math.ceil(rawSecs * 1000)));
+    modelCooldownUntil.set(modelName, Date.now() + cooldownMs);
+    return;
+  }
+  if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+    const rawSecs = extractRawRetryDelaySeconds(msg) ?? 60;
+    const cooldownMs = Math.min(180_000, Math.max(15_000, Math.ceil(rawSecs * 1000)));
+    modelCooldownUntil.set(modelName, Date.now() + cooldownMs);
+    return;
+  }
+  if (msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('high demand') || msg.includes('timed out')) {
+    modelCooldownUntil.set(modelName, Date.now() + 45_000);
+  }
+}
+
+function getOrderedCandidateModels(
+  preferredModels: readonly ('gemini-3.1-flash-lite' | 'gemini-4-hydrogen')[]
+): ('gemini-3.1-flash-lite' | 'gemini-4-hydrogen')[] {
+  const available = preferredModels.filter((m) => isModelAvailable(m));
+  const cooling = preferredModels.filter((m) => !isModelAvailable(m));
+  return [...available, ...cooling];
+}
+
+async function withRetry<T>(
+  fn: () => Promise<T>,
+  maxAttempts = 3,
+  options?: { failFastOnQuotaOrDemand?: boolean }
+): Promise<T> {
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
@@ -102,7 +161,7 @@ async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 4): Promise<T> {
     } catch (err) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
-      // Do not retry on invalid API key, permission denied, invalid request schema, or missing model
+      // Do not retry on invalid API key, permission denied, invalid request schema, missing model, or daily quota limit
       if (
         msg.includes('API_KEY_INVALID') ||
         msg.includes('PERMISSION_DENIED') ||
@@ -111,17 +170,30 @@ async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 4): Promise<T> {
         msg.includes('401') ||
         msg.includes('403') ||
         msg.includes('404') ||
-        msg.includes('not configured')
+        msg.includes('not configured') ||
+        isDailyQuotaOrLongCooldownError(msg)
+      ) {
+        throw err;
+      }
+      // If a fallback model is waiting in line, fail fast on 429 / 503 / timeout instead of stalling
+      if (
+        options?.failFastOnQuotaOrDemand &&
+        (msg.includes('429') ||
+          msg.includes('RESOURCE_EXHAUSTED') ||
+          msg.includes('503') ||
+          msg.includes('UNAVAILABLE') ||
+          msg.includes('high demand') ||
+          msg.includes('timed out'))
       ) {
         throw err;
       }
       if (attempt < maxAttempts) {
         const isRateLimit = msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
-        const baseDelay = isRateLimit ? 2500 : 1200;
+        const baseDelay = isRateLimit ? 2000 : 1000;
         const backoff = isRateLimit
-          ? extractRetryDelayMs(msg, Math.min(25000, baseDelay * Math.pow(2, attempt - 1)))
-          : Math.min(20000, baseDelay * Math.pow(2, attempt - 1));
-        const jitter = Math.round(Math.random() * 400);
+          ? extractRetryDelayMs(msg, Math.min(12000, baseDelay * Math.pow(2, attempt - 1)))
+          : Math.min(10000, baseDelay * Math.pow(2, attempt - 1));
+        const jitter = Math.round(Math.random() * 350);
         await new Promise((r) => setTimeout(r, backoff + jitter));
       }
     }
@@ -474,8 +546,8 @@ export function parseTimestampedTranscriptLines(
 
 /**
  * Transcribes a single audio chunk using a resilient 3-tier Gemini audio pipeline
- * (gemini-3.5-transcribe -> gemini-4-hydrogen -> gemini-3.1-flash-lite)
- * with single-pass timestamp/phrase parsing so we never double-send audio tokens.
+ * (gemini-3.5-transcribe -> gemini-3.1-flash-lite -> gemini-4-hydrogen)
+ * with single-pass timestamp/phrase parsing and per-model quota cooldown awareness.
  */
 export async function transcribeAudioChunk(params: {
   audioPath: string;
@@ -491,10 +563,9 @@ export async function transcribeAudioChunk(params: {
   const languageDirective = buildLanguageDirective(params.language);
 
   // Step 1: Fast single-pass speech-to-text via gemini-3.5-transcribe
-  // Guard against Free Tier 10,000 input tokens/min limit (~32 audio tokens/sec)
   let verbatimReference = '';
   const canUseFastTranscribe =
-    params.chunkDurationSeconds <= 180 && Date.now() >= transcribeCooldownUntil;
+    params.chunkDurationSeconds <= 180 && isModelAvailable('gemini-3.5-transcribe');
 
   if (canUseFastTranscribe) {
     try {
@@ -527,9 +598,10 @@ export async function transcribeAudioChunk(params: {
                 ],
               },
             }),
-          1
+          1,
+          { failFastOnQuotaOrDemand: true }
         ),
-        35_000,
+        32_000,
         'gemini-3.5-transcribe'
       );
       verbatimReference = (transcribeRes.text ?? '').trim();
@@ -537,23 +609,11 @@ export async function transcribeAudioChunk(params: {
         `[Gemini] gemini-3.5-transcribe chunk ${params.chunkIndex} finished in ${Date.now() - t0}ms (${verbatimReference.length} chars)`
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
-        const cooldownMs = extractRetryDelayMs(msg, 62_000);
-        transcribeCooldownUntil = Date.now() + cooldownMs;
-        console.log(
-          `[Gemini] gemini-3.5-transcribe rate-limited (cooldown ${Math.round(cooldownMs / 1000)}s); routing chunk ${params.chunkIndex} to gemini-4-hydrogen.`
-        );
-      } else {
-        console.log(
-          `[Gemini] Routing chunk ${params.chunkIndex} transcription to gemini-4-hydrogen (${msg.slice(0, 120)}).`
-        );
-      }
+      recordModelCooldown('gemini-3.5-transcribe', err);
+      console.log(
+        `[Gemini] Routing chunk ${params.chunkIndex} transcription to fallback audio aligner.`
+      );
     }
-  } else {
-    console.log(
-      `[Gemini] Chunk ${params.chunkIndex} (${params.chunkDurationSeconds.toFixed(0)}s) routed directly to gemini-4-hydrogen audio alignment.`
-    );
   }
 
   if (verbatimReference === '[NO_SPEECH]' || /^\[?NO[_\s]SPEECH\]?$/i.test(verbatimReference)) {
@@ -561,7 +621,7 @@ export async function transcribeAudioChunk(params: {
   }
 
   // Fast path: if gemini-3.5-transcribe returned text (with OR without timestamp brackets),
-  // parseTimestampedTranscriptLines now handles both timestamped lines and plain text phrase segmentation,
+  // parseTimestampedTranscriptLines handles both timestamped lines and plain text phrase segmentation,
   // avoiding a duplicate base64 audio call!
   if (verbatimReference) {
     const directSegments = parseTimestampedTranscriptLines(
@@ -571,8 +631,6 @@ export async function transcribeAudioChunk(params: {
       params.chunkDurationSeconds
     );
     if (directSegments.length > 0) {
-      // If user explicitly requested Hinglish or Roman Urdu and the ASR model returned Devanagari or Urdu Arabic script,
-      // run a lightweight text-only transliteration pass (costs almost zero tokens compared to audio)
       if (
         (params.language === 'hinglish' || params.language === 'roman_ur') &&
         directSegments.some((s) => /[\u0600-\u06FF\u0900-\u097F]/.test(s.text))
@@ -612,7 +670,8 @@ export async function transcribeAudioChunk(params: {
     }
   }
 
-  // Step 2: Structured timestamped alignment via gemini-4-hydrogen (with fallback to gemini-3.1-flash-lite)
+  // Step 2: Structured timestamped alignment preferring gemini-3.1-flash-lite (high quota & low latency)
+  // with automatic cooldown-aware fallback to gemini-4-hydrogen
   const prompt = [
     `You are a frame-accurate speech-to-text forced timestamp aligner.`,
     `This audio chunk is ${params.chunkDurationSeconds.toFixed(2)} seconds long (local timestamps from 0.00 to ${params.chunkDurationSeconds.toFixed(2)} seconds).`,
@@ -654,45 +713,51 @@ export async function transcribeAudioChunk(params: {
     segments?: Array<{ start: number; end: number; speaker: string; text: string }>;
   } | null = null;
 
-  const fallbackModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
+  const candidateModels = getOrderedCandidateModels(['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
   let lastModelErr: unknown = null;
 
-  for (const modelName of fallbackModels) {
+  for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
+    const modelName = candidateModels[mIdx];
+    const hasNextFallback = mIdx < candidateModels.length - 1;
     try {
       const t1 = Date.now();
       parsed = await withTimeout(
-        withRetry(async () => {
-          const alignedRes = await ai.models.generateContent({
-            model: modelName,
-            contents: {
-              parts: [
-                {
-                  inlineData: {
-                    mimeType: 'audio/mp3',
-                    data: base64Audio,
+        withRetry(
+          async () => {
+            const alignedRes = await ai.models.generateContent({
+              model: modelName,
+              contents: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/mp3',
+                      data: base64Audio,
+                    },
                   },
-                },
-                { text: prompt },
-              ],
-            },
-            config: {
-              ...(modelName === 'gemini-4-hydrogen'
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                : {}),
-              responseMimeType: 'application/json',
-              responseSchema,
-            },
-          });
+                  { text: prompt },
+                ],
+              },
+              config: {
+                ...(modelName === 'gemini-4-hydrogen'
+                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                  : {}),
+                responseMimeType: 'application/json',
+                responseSchema,
+              },
+            });
 
-          return parseJsonSafely<{
-            detectedLanguage?: string;
-            segments?: Array<{ start: number; end: number; speaker: string; text: string }>;
-          }>(alignedRes.text, {
-            detectedLanguage: params.language === 'auto' ? 'en' : params.language,
-            segments: [],
-          });
-        }, 2),
-        45_000,
+            return parseJsonSafely<{
+              detectedLanguage?: string;
+              segments?: Array<{ start: number; end: number; speaker: string; text: string }>;
+            }>(alignedRes.text, {
+              detectedLanguage: params.language === 'auto' ? 'en' : params.language,
+              segments: [],
+            });
+          },
+          hasNextFallback ? 1 : 2,
+          { failFastOnQuotaOrDemand: hasNextFallback }
+        ),
+        35_000,
         `${modelName}-transcribe`
       );
       console.log(
@@ -701,9 +766,9 @@ export async function transcribeAudioChunk(params: {
       break;
     } catch (err) {
       lastModelErr = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn(
-        `[Gemini] ${modelName} failed on chunk ${params.chunkIndex} (${msg.slice(0, 140)}). Trying next fallback...`
+      recordModelCooldown(modelName, err);
+      console.log(
+        `[Gemini] Switching chunk ${params.chunkIndex} from ${modelName} to next available model...`
       );
     }
   }
@@ -743,8 +808,8 @@ export async function transcribeAudioChunk(params: {
 }
 
 /**
- * Analyzes sampled video keyframes with Gemini 4 Hydrogen to determine active speaker focal point (X, Y)
- * and scene descriptions for intelligent 9:16 Auto Reframe and Face Tracking.
+ * Analyzes sampled video keyframes with multi-model fallback (gemini-3.1-flash-lite -> gemini-4-hydrogen)
+ * to determine active speaker focal point (X, Y) and scene descriptions for 9:16 Auto Reframe and Face Tracking.
  */
 export async function analyzeKeyframesForFraming(
   keyframes: Array<{ time: number; filePath: string }>
@@ -776,62 +841,79 @@ export async function analyzeKeyframesForFraming(
       'For each numbered video frame above, estimate the primary active speaker or subject focal point normalized coordinates: speakerX (0.0 left edge to 1.0 right edge, default 0.5 if centered or no face), speakerY (0.0 top edge to 1.0 bottom edge, default 0.42), and a concise 5-10 word visual description.',
   });
 
-  try {
-    const t0 = Date.now();
-    const parsed = await withRetry(async () => {
-      const res = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: { parts },
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                frameIndex: { type: Type.INTEGER },
-                speakerX: { type: Type.NUMBER },
-                speakerY: { type: Type.NUMBER },
-                description: { type: Type.STRING },
+  const candidateModels = getOrderedCandidateModels(['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+  for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
+    const modelName = candidateModels[mIdx];
+    const hasNextFallback = mIdx < candidateModels.length - 1;
+    try {
+      const t0 = Date.now();
+      const parsed = await withTimeout(
+        withRetry(
+          async () => {
+            const res = await ai.models.generateContent({
+              model: modelName,
+              contents: { parts },
+              config: {
+                ...(modelName === 'gemini-4-hydrogen'
+                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                  : {}),
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      frameIndex: { type: Type.INTEGER },
+                      speakerX: { type: Type.NUMBER },
+                      speakerY: { type: Type.NUMBER },
+                      description: { type: Type.STRING },
+                    },
+                    required: ['frameIndex', 'speakerX', 'speakerY', 'description'],
+                  },
+                },
               },
-              required: ['frameIndex', 'speakerX', 'speakerY', 'description'],
-            },
+            });
+            const data = parseJsonSafely<
+              Array<{
+                frameIndex: number;
+                speakerX: number;
+                speakerY: number;
+                description: string;
+              }>
+            >(res.text, []);
+            if (!Array.isArray(data)) {
+              throw new Error('Keyframe framing response was not an array.');
+            }
+            return data;
           },
-        },
-      });
-      const data = parseJsonSafely<
-        Array<{
-          frameIndex: number;
-          speakerX: number;
-          speakerY: number;
-          description: string;
-        }>
-      >(res.text, []);
-      if (!Array.isArray(data)) {
-        throw new Error('Keyframe framing response was not an array.');
-      }
-      return data;
-    }, 2);
-    console.log(`[Gemini] visual framing (${selected.length} frames) finished in ${Date.now() - t0}ms`);
+          hasNextFallback ? 1 : 2,
+          { failFastOnQuotaOrDemand: hasNextFallback }
+        ),
+        25_000,
+        `${modelName}-framing`
+      );
+      console.log(`[Gemini] visual framing (${selected.length} frames via ${modelName}) finished in ${Date.now() - t0}ms`);
 
-    return parsed
-      .filter((item) => item.frameIndex >= 0 && item.frameIndex < selected.length)
-      .map((item) => ({
-        time: selected[item.frameIndex].time,
-        speakerX: Math.max(0.15, Math.min(0.85, Number(item.speakerX) || 0.5)),
-        speakerY: Math.max(0.15, Math.min(0.85, Number(item.speakerY) || 0.45)),
-        description: item.description || 'Video frame',
-      }));
-  } catch (err) {
-    console.warn('Keyframe visual framing analysis failed, using centered defaults:', err);
-    return selected.map((kf) => ({
-      time: kf.time,
-      speakerX: 0.5,
-      speakerY: 0.45,
-      description: 'Detected scene frame',
-    }));
+      return parsed
+        .filter((item) => item.frameIndex >= 0 && item.frameIndex < selected.length)
+        .map((item) => ({
+          time: selected[item.frameIndex].time,
+          speakerX: Math.max(0.15, Math.min(0.85, Number(item.speakerX) || 0.5)),
+          speakerY: Math.max(0.15, Math.min(0.85, Number(item.speakerY) || 0.45)),
+          description: item.description || 'Video frame',
+        }));
+    } catch (err) {
+      recordModelCooldown(modelName, err);
+    }
   }
+
+  console.log('[Gemini] Using centered active-speaker framing defaults for sampled keyframes.');
+  return selected.map((kf) => ({
+    time: kf.time,
+    speakerX: 0.5,
+    speakerY: 0.45,
+    description: 'Detected scene frame',
+  }));
 }
 
 export interface SelectedHighlight {
@@ -1114,97 +1196,127 @@ export async function discoverHookCandidatesWithGemini(params: {
       .join('\n\n');
 
     const t0 = Date.now();
-    const parsed = await withRetry(async () => {
-      const res = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
+    const discoverySchema = {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          title: { type: Type.STRING, description: 'Sharp, truthful clip hook title (4-9 words)' },
+          topic: { type: Type.STRING, description: 'Short 2-4 word topic label for diversity grouping' },
+          openingDialogue: {
+            type: Type.STRING,
+            description: 'Exact verbatim first sentence spoken at startTime from the transcript',
+          },
+          description: { type: Type.STRING, description: '1-2 sentence summary of the full moment & payoff' },
+          reasonSelected: {
+            type: Type.STRING,
+            description: 'Specific explanation of why this opening hook and payoff will hold viewer attention',
+          },
+          category: {
+            type: Type.STRING,
+            description: 'One of: interesting, educational, funny, emotional, informative, storytelling, debate, hook',
+          },
+          startTime: { type: Type.NUMBER, description: 'Exact sentence start timestamp in seconds' },
+          endTime: { type: Type.NUMBER, description: 'Exact sentence end timestamp in seconds' },
+          hookTitle: { type: Type.STRING, description: 'Short 2-5 word on-screen hook overlay text' },
+          speakerLabel: { type: Type.STRING, description: 'Primary speaker label' },
+          emphasizedKeywords: {
             type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                title: { type: Type.STRING, description: 'Sharp, truthful clip hook title (4-9 words)' },
-                topic: { type: Type.STRING, description: 'Short 2-4 word topic label for diversity grouping' },
-                openingDialogue: {
-                  type: Type.STRING,
-                  description: 'Exact verbatim first sentence spoken at startTime from the transcript',
-                },
-                description: { type: Type.STRING, description: '1-2 sentence summary of the full moment & payoff' },
-                reasonSelected: {
-                  type: Type.STRING,
-                  description: 'Specific explanation of why this opening hook and payoff will hold viewer attention',
-                },
-                category: {
-                  type: Type.STRING,
-                  description: 'One of: interesting, educational, funny, emotional, informative, storytelling, debate, hook',
-                },
-                startTime: { type: Type.NUMBER, description: 'Exact sentence start timestamp in seconds' },
-                endTime: { type: Type.NUMBER, description: 'Exact sentence end timestamp in seconds' },
-                hookTitle: { type: Type.STRING, description: 'Short 2-5 word on-screen hook overlay text' },
-                speakerLabel: { type: Type.STRING, description: 'Primary speaker label' },
-                emphasizedKeywords: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: '2-4 actual spoken keywords from this clip',
-                },
-                rawRatings: {
-                  type: Type.OBJECT,
-                  properties: {
-                    openingHook: { type: Type.INTEGER, description: '0-100 opening hook strength' },
-                    curiosityInterest: { type: Type.INTEGER, description: '0-100 curiosity and retention pull' },
-                    emotionalEngagement: { type: Type.INTEGER, description: '0-100 emotional resonance' },
-                    infoEntertainment: { type: Type.INTEGER, description: '0-100 educational or entertainment payoff' },
-                    storyCompleteness: { type: Type.INTEGER, description: '0-100 complete beginning/middle/end arc' },
-                    standaloneContext: { type: Type.INTEGER, description: '0-100 makes complete sense without prior video' },
-                    audioVisualQuality: { type: Type.INTEGER, description: '0-100 vocal clarity & visual framing quality' },
-                    surprisingScore: { type: Type.INTEGER, description: '0-100 surprise / revelation factor' },
-                    storytellingScore: { type: Type.INTEGER, description: '0-100 narrative storytelling strength' },
-                    entertainingScore: { type: Type.INTEGER, description: '0-100 entertainment / humor appeal' },
-                    informativeScore: { type: Type.INTEGER, description: '0-100 practical educational / informational value' },
-                    emotionalScore: { type: Type.INTEGER, description: '0-100 emotional depth / reaction' },
-                  },
-                  required: [
-                    'openingHook',
-                    'curiosityInterest',
-                    'emotionalEngagement',
-                    'infoEntertainment',
-                    'storyCompleteness',
-                    'standaloneContext',
-                    'audioVisualQuality',
-                    'surprisingScore',
-                    'storytellingScore',
-                    'entertainingScore',
-                    'informativeScore',
-                    'emotionalScore',
-                  ],
-                },
-              },
-              required: [
-                'title',
-                'topic',
-                'openingDialogue',
-                'description',
-                'reasonSelected',
-                'category',
-                'startTime',
-                'endTime',
-                'hookTitle',
-                'speakerLabel',
-                'emphasizedKeywords',
-                'rawRatings',
-              ],
+            items: { type: Type.STRING },
+            description: '2-4 actual spoken keywords from this clip',
+          },
+          rawRatings: {
+            type: Type.OBJECT,
+            properties: {
+              openingHook: { type: Type.INTEGER, description: '0-100 opening hook strength' },
+              curiosityInterest: { type: Type.INTEGER, description: '0-100 curiosity and retention pull' },
+              emotionalEngagement: { type: Type.INTEGER, description: '0-100 emotional resonance' },
+              infoEntertainment: { type: Type.INTEGER, description: '0-100 educational or entertainment payoff' },
+              storyCompleteness: { type: Type.INTEGER, description: '0-100 complete beginning/middle/end arc' },
+              standaloneContext: { type: Type.INTEGER, description: '0-100 makes complete sense without prior video' },
+              audioVisualQuality: { type: Type.INTEGER, description: '0-100 vocal clarity & visual framing quality' },
+              surprisingScore: { type: Type.INTEGER, description: '0-100 surprise / revelation factor' },
+              storytellingScore: { type: Type.INTEGER, description: '0-100 narrative storytelling strength' },
+              entertainingScore: { type: Type.INTEGER, description: '0-100 entertainment / humor appeal' },
+              informativeScore: { type: Type.INTEGER, description: '0-100 practical educational / informational value' },
+              emotionalScore: { type: Type.INTEGER, description: '0-100 emotional depth / reaction' },
             },
+            required: [
+              'openingHook',
+              'curiosityInterest',
+              'emotionalEngagement',
+              'infoEntertainment',
+              'storyCompleteness',
+              'standaloneContext',
+              'audioVisualQuality',
+              'surprisingScore',
+              'storytellingScore',
+              'entertainingScore',
+              'informativeScore',
+              'emotionalScore',
+            ],
           },
         },
-      });
-      const data = parseJsonSafely<DiscoveredHookCandidate[]>(res.text, []);
-      if (!Array.isArray(data)) throw new Error('Pass 1 discovery response was not an array.');
-      return data;
-    });
-    console.log(`[Gemini] Pass 1 Hook Discovery finished in ${Date.now() - t0}ms (${parsed.length} candidates)`);
+        required: [
+          'title',
+          'topic',
+          'openingDialogue',
+          'description',
+          'reasonSelected',
+          'category',
+          'startTime',
+          'endTime',
+          'hookTitle',
+          'speakerLabel',
+          'emphasizedKeywords',
+          'rawRatings',
+        ],
+      },
+    };
+
+    let parsed: DiscoveredHookCandidate[] | null = null;
+    let lastDiscErr: unknown = null;
+    const candidateModels = getOrderedCandidateModels(['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+
+    for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
+      const modelName = candidateModels[mIdx];
+      const hasNextFallback = mIdx < candidateModels.length - 1;
+      try {
+        parsed = await withTimeout(
+          withRetry(
+            async () => {
+              const res = await ai.models.generateContent({
+                model: modelName,
+                contents: prompt,
+                config: {
+                  ...(modelName === 'gemini-4-hydrogen'
+                    ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                    : {}),
+                  responseMimeType: 'application/json',
+                  responseSchema: discoverySchema,
+                },
+              });
+              const data = parseJsonSafely<DiscoveredHookCandidate[]>(res.text, []);
+              if (!Array.isArray(data)) throw new Error('Pass 1 discovery response was not an array.');
+              return data;
+            },
+            hasNextFallback ? 1 : 2,
+            { failFastOnQuotaOrDemand: hasNextFallback }
+          ),
+          35_000,
+          `${modelName}-discovery`
+        );
+        console.log(`[Gemini] Pass 1 Hook Discovery (${modelName}) finished in ${Date.now() - t0}ms (${parsed.length} candidates)`);
+        break;
+      } catch (err) {
+        lastDiscErr = err;
+        recordModelCooldown(modelName, err);
+      }
+    }
+
+    if (!parsed) {
+      throw lastDiscErr instanceof Error ? lastDiscErr : new Error('Pass 1 discovery models were temporarily unavailable.');
+    }
 
     for (const item of parsed) {
       const minLen = Math.min(4, Math.max(1, params.videoDuration * 0.4));
@@ -1308,86 +1420,110 @@ export async function verifyHookCandidatesWithGemini(params: {
       candidateBlocks,
     ].join('\n\n');
 
-    try {
-      const t0 = Date.now();
-      const verifiedBatch = await withRetry(async () => {
-        const res = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: prompt,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  candidateIndex: { type: Type.INTEGER },
-                  approved: { type: Type.BOOLEAN },
-                  refinedStartTime: { type: Type.NUMBER },
-                  refinedEndTime: { type: Type.NUMBER },
-                  verificationNotes: {
-                    type: Type.STRING,
-                    description: 'Concise 1-sentence audit note confirming opening, context, and ending quality',
-                  },
-                  rejectedReasons: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                  },
-                  rawRatings: {
-                    type: Type.OBJECT,
-                    properties: {
-                      openingHook: { type: Type.INTEGER },
-                      curiosityInterest: { type: Type.INTEGER },
-                      emotionalEngagement: { type: Type.INTEGER },
-                      infoEntertainment: { type: Type.INTEGER },
-                      storyCompleteness: { type: Type.INTEGER },
-                      standaloneContext: { type: Type.INTEGER },
-                      audioVisualQuality: { type: Type.INTEGER },
-                      surprisingScore: { type: Type.INTEGER },
-                      storytellingScore: { type: Type.INTEGER },
-                      entertainingScore: { type: Type.INTEGER },
-                      informativeScore: { type: Type.INTEGER },
-                      emotionalScore: { type: Type.INTEGER },
-                    },
-                    required: [
-                      'openingHook',
-                      'curiosityInterest',
-                      'emotionalEngagement',
-                      'infoEntertainment',
-                      'storyCompleteness',
-                      'standaloneContext',
-                      'audioVisualQuality',
-                      'surprisingScore',
-                      'storytellingScore',
-                      'entertainingScore',
-                      'informativeScore',
-                      'emotionalScore',
-                    ],
-                  },
-                },
-                required: [
-                  'candidateIndex',
-                  'approved',
-                  'refinedStartTime',
-                  'refinedEndTime',
-                  'verificationNotes',
-                  'rejectedReasons',
-                  'rawRatings',
-                ],
-              },
-            },
+    const verifySchema = {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          candidateIndex: { type: Type.INTEGER },
+          approved: { type: Type.BOOLEAN },
+          refinedStartTime: { type: Type.NUMBER },
+          refinedEndTime: { type: Type.NUMBER },
+          verificationNotes: {
+            type: Type.STRING,
+            description: 'Concise 1-sentence audit note confirming opening, context, and ending quality',
           },
-        });
-        const data = parseJsonSafely<VerifiedHookCandidateResult[]>(res.text, []);
-        if (!Array.isArray(data)) throw new Error('Pass 2 verification response was not an array.');
-        return data;
-      }, 2);
-      console.log(`[Gemini] Pass 2 Verification (${batch.length} candidates) finished in ${Date.now() - t0}ms`);
+          rejectedReasons: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
+          rawRatings: {
+            type: Type.OBJECT,
+            properties: {
+              openingHook: { type: Type.INTEGER },
+              curiosityInterest: { type: Type.INTEGER },
+              emotionalEngagement: { type: Type.INTEGER },
+              infoEntertainment: { type: Type.INTEGER },
+              storyCompleteness: { type: Type.INTEGER },
+              standaloneContext: { type: Type.INTEGER },
+              audioVisualQuality: { type: Type.INTEGER },
+              surprisingScore: { type: Type.INTEGER },
+              storytellingScore: { type: Type.INTEGER },
+              entertainingScore: { type: Type.INTEGER },
+              informativeScore: { type: Type.INTEGER },
+              emotionalScore: { type: Type.INTEGER },
+            },
+            required: [
+              'openingHook',
+              'curiosityInterest',
+              'emotionalEngagement',
+              'infoEntertainment',
+              'storyCompleteness',
+              'standaloneContext',
+              'audioVisualQuality',
+              'surprisingScore',
+              'storytellingScore',
+              'entertainingScore',
+              'informativeScore',
+              'emotionalScore',
+            ],
+          },
+        },
+        required: [
+          'candidateIndex',
+          'approved',
+          'refinedStartTime',
+          'refinedEndTime',
+          'verificationNotes',
+          'rejectedReasons',
+          'rawRatings',
+        ],
+      },
+    };
+
+    let verifiedBatch: VerifiedHookCandidateResult[] | null = null;
+    const candidateModels = getOrderedCandidateModels(['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+
+    for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
+      const modelName = candidateModels[mIdx];
+      const hasNextFallback = mIdx < candidateModels.length - 1;
+      try {
+        const t0 = Date.now();
+        verifiedBatch = await withTimeout(
+          withRetry(
+            async () => {
+              const res = await ai.models.generateContent({
+                model: modelName,
+                contents: prompt,
+                config: {
+                  ...(modelName === 'gemini-4-hydrogen'
+                    ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                    : {}),
+                  responseMimeType: 'application/json',
+                  responseSchema: verifySchema,
+                },
+              });
+              const data = parseJsonSafely<VerifiedHookCandidateResult[]>(res.text, []);
+              if (!Array.isArray(data)) throw new Error('Pass 2 verification response was not an array.');
+              return data;
+            },
+            hasNextFallback ? 1 : 2,
+            { failFastOnQuotaOrDemand: hasNextFallback }
+          ),
+          35_000,
+          `${modelName}-verify`
+        );
+        console.log(`[Gemini] Pass 2 Verification (${batch.length} candidates via ${modelName}) finished in ${Date.now() - t0}ms`);
+        break;
+      } catch (err) {
+        recordModelCooldown(modelName, err);
+      }
+    }
+
+    if (verifiedBatch) {
       results.push(...verifiedBatch);
-    } catch (err) {
-      console.warn('Pass 2 verification batch fallback:', err instanceof Error ? err.message : err);
-      // Graceful fallback: keep Pass 1 scores & boundaries if Pass 2 transiently fails
+    } else {
+      console.log('[Gemini] Using transcript boundary and audio silence verification fallback for batch.');
       for (const c of batch) {
         results.push({
           candidateIndex: c.index,
@@ -1476,6 +1612,69 @@ export async function selectHighlightsWithGemini(params: {
       : '';
 
   const allCandidates: SelectedHighlight[] = [];
+  const highlightSchema = {
+    type: Type.ARRAY,
+    items: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING, description: 'Compelling concise clip title (4-9 words)' },
+        description: { type: Type.STRING, description: '2-sentence viewer-facing summary of the clip' },
+        reasonSelected: {
+          type: Type.STRING,
+          description: 'Concise editorial explanation of why AI chose this moment (hook, insight, story arc)',
+        },
+        category: {
+          type: Type.STRING,
+          description:
+            'One of: interesting, educational, funny, emotional, informative, storytelling, debate, hook',
+        },
+        startTime: { type: Type.NUMBER, description: 'Start timestamp in seconds' },
+        endTime: { type: Type.NUMBER, description: 'End timestamp in seconds' },
+        hookTitle: { type: Type.STRING, description: 'Short 2-5 word on-screen hook title' },
+        speakerLabel: { type: Type.STRING, description: 'Main speaker name or label' },
+        emphasizedKeywords: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: '2-4 key spoken words from this clip to highlight visually',
+        },
+        scores: {
+          type: Type.OBJECT,
+          properties: {
+            overall: { type: Type.INTEGER },
+            hookStrength: { type: Type.INTEGER },
+            engagement: { type: Type.INTEGER },
+            educationalValue: { type: Type.INTEGER },
+            emotionalImpact: { type: Type.INTEGER },
+            humor: { type: Type.INTEGER },
+            informationValue: { type: Type.INTEGER },
+            storyCompleteness: { type: Type.INTEGER },
+          },
+          required: [
+            'overall',
+            'hookStrength',
+            'engagement',
+            'educationalValue',
+            'emotionalImpact',
+            'humor',
+            'informationValue',
+            'storyCompleteness',
+          ],
+        },
+      },
+      required: [
+        'title',
+        'description',
+        'reasonSelected',
+        'category',
+        'startTime',
+        'endTime',
+        'hookTitle',
+        'speakerLabel',
+        'emphasizedKeywords',
+        'scores',
+      ],
+    },
+  };
 
   for (const windowText of windows) {
     const prompt = [
@@ -1495,84 +1694,50 @@ export async function selectHighlightsWithGemini(params: {
       .filter(Boolean)
       .join('\n\n');
 
-    const parsed = await withRetry(async () => {
-      const res = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                title: { type: Type.STRING, description: 'Compelling concise clip title (4-9 words)' },
-                description: { type: Type.STRING, description: '2-sentence viewer-facing summary of the clip' },
-                reasonSelected: {
-                  type: Type.STRING,
-                  description: 'Concise editorial explanation of why AI chose this moment (hook, insight, story arc)',
+    let parsed: SelectedHighlight[] | null = null;
+    let lastHlErr: unknown = null;
+    const candidateModels = getOrderedCandidateModels(['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+
+    for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
+      const modelName = candidateModels[mIdx];
+      const hasNextFallback = mIdx < candidateModels.length - 1;
+      try {
+        parsed = await withTimeout(
+          withRetry(
+            async () => {
+              const res = await ai.models.generateContent({
+                model: modelName,
+                contents: prompt,
+                config: {
+                  ...(modelName === 'gemini-4-hydrogen'
+                    ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                    : {}),
+                  responseMimeType: 'application/json',
+                  responseSchema: highlightSchema,
                 },
-                category: {
-                  type: Type.STRING,
-                  description:
-                    'One of: interesting, educational, funny, emotional, informative, storytelling, debate, hook',
-                },
-                startTime: { type: Type.NUMBER, description: 'Start timestamp in seconds' },
-                endTime: { type: Type.NUMBER, description: 'End timestamp in seconds' },
-                hookTitle: { type: Type.STRING, description: 'Short 2-5 word on-screen hook title' },
-                speakerLabel: { type: Type.STRING, description: 'Main speaker name or label' },
-                emphasizedKeywords: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: '2-4 key spoken words from this clip to highlight visually',
-                },
-                scores: {
-                  type: Type.OBJECT,
-                  properties: {
-                    overall: { type: Type.INTEGER },
-                    hookStrength: { type: Type.INTEGER },
-                    engagement: { type: Type.INTEGER },
-                    educationalValue: { type: Type.INTEGER },
-                    emotionalImpact: { type: Type.INTEGER },
-                    humor: { type: Type.INTEGER },
-                    informationValue: { type: Type.INTEGER },
-                    storyCompleteness: { type: Type.INTEGER },
-                  },
-                  required: [
-                    'overall',
-                    'hookStrength',
-                    'engagement',
-                    'educationalValue',
-                    'emotionalImpact',
-                    'humor',
-                    'informationValue',
-                    'storyCompleteness',
-                  ],
-                },
-              },
-              required: [
-                'title',
-                'description',
-                'reasonSelected',
-                'category',
-                'startTime',
-                'endTime',
-                'hookTitle',
-                'speakerLabel',
-                'emphasizedKeywords',
-                'scores',
-              ],
+              });
+              const data = parseJsonSafely<SelectedHighlight[]>(res.text, []);
+              if (!Array.isArray(data)) {
+                throw new Error('Highlight selection response was not an array.');
+              }
+              return data;
             },
-          },
-        },
-      });
-      const data = parseJsonSafely<SelectedHighlight[]>(res.text, []);
-      if (!Array.isArray(data)) {
-        throw new Error('Highlight selection response was not an array.');
+            hasNextFallback ? 1 : 2,
+            { failFastOnQuotaOrDemand: hasNextFallback }
+          ),
+          35_000,
+          `${modelName}-highlights`
+        );
+        break;
+      } catch (err) {
+        lastHlErr = err;
+        recordModelCooldown(modelName, err);
       }
-      return data;
-    });
+    }
+
+    if (!parsed) {
+      throw lastHlErr instanceof Error ? lastHlErr : new Error('Highlight selection models were temporarily unavailable.');
+    }
 
     for (const item of parsed) {
       const clamp = (n: number) => Math.max(0, Math.min(100, Math.round(Number(n) || 70)));

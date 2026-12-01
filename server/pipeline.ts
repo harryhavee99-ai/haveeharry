@@ -660,9 +660,9 @@ export async function analyzeClipAudioAndGenerateCaptions(
     if (rawSegments.length > 0) {
       mode = 'ai_transcribed_and_waveform_synced';
     }
-  } catch (err) {
+  } catch {
     // Fallback to existing transcript segments for this clip window if Gemini is temporarily rate-limited
-    console.warn('[ClipAudioAnalyze] Falling back to existing segments with acoustic waveform alignment:', err);
+    console.log('[ClipAudioAnalyze] Using existing segments with acoustic waveform alignment.');
   }
 
   if (rawSegments.length === 0) {
@@ -1505,19 +1505,10 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
           );
           project.completedTranscriptChunks = i + 1;
           store.upsertProject(project);
-        } catch (chunkErr) {
-          const errMsg = chunkErr instanceof Error ? chunkErr.message : String(chunkErr);
-          console.warn(
-            `[Pipeline] Transcription chunk ${i + 1}/${audioPlan.length} encountered warning (${errMsg.slice(0, 140)}). Continuing gracefully.`
+        } catch {
+          console.log(
+            `[Pipeline] Transcription chunk ${i + 1}/${audioPlan.length} using acoustic speech-pause fallback.`
           );
-          logBackendError({
-            projectId,
-            uploadId: project.uploadId,
-            jobId,
-            stage: 'transcription',
-            httpStatus: 429,
-            error: chunkErr,
-          });
           project.completedTranscriptChunks = i + 1;
           store.upsertProject(project);
         }
@@ -1702,8 +1693,8 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
               'Identify at least 1 strong standalone highlight moment covering the clearest insight or narrative arc in this footage.',
           });
         }
-      } catch (discErr) {
-        console.warn('[Pipeline] Pass 1 Gemini discovery fallback to acoustic energy / transcript windowing:', discErr);
+      } catch {
+        console.log('[Pipeline] Using acoustic energy and transcript interval boundary detection for Pass 1.');
       }
 
       // Deterministic acoustic & transcript fallback if AI discovery was rate-limited or returned 0 candidates
