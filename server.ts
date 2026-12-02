@@ -75,31 +75,32 @@ function verifyDownloadToken(
   return crypto.timingSafeEqual(Buffer.from(token), Buffer.from(expected));
 }
 
-const ALLOWED_EXTENSIONS = new Set([
-  '.mp4',
-  '.mov',
-  '.mkv',
-  '.webm',
-  '.m4v',
-  '.avi',
-  '.flv',
-  '.ts',
-  '.3gp',
-  '.3g2',
-  '.wmv',
-  '.asf',
-  '.mpeg',
-  '.mpg',
-  '.mts',
-  '.m2ts',
-  '.ogv',
-  '.ogg',
-  '.vob',
-  '.f4v',
-  '.divx',
-  '.mxf',
-  '.rm',
-  '.rmvb',
+const BLOCKED_NON_MEDIA_EXTENSIONS = new Set([
+  '.txt',
+  '.pdf',
+  '.doc',
+  '.docx',
+  '.xls',
+  '.xlsx',
+  '.csv',
+  '.json',
+  '.xml',
+  '.html',
+  '.htm',
+  '.zip',
+  '.rar',
+  '.7z',
+  '.tar',
+  '.gz',
+  '.exe',
+  '.dmg',
+  '.apk',
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.gif',
+  '.svg',
+  '.webp',
 ]);
 const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB high-speed proxy-safe chunks (supports parallel worker streaming & unlimited file sizes)
 
@@ -298,18 +299,19 @@ async function ensureBrowserH264Preview(
 
   activePreviewTranscodes.set(project.id, transcodePromise);
 
-  // Wait up to 14 seconds synchronously for short/medium videos so the user gets an instant playable H.264 preview right away!
+  // Wait up to 3.5 seconds synchronously for short clips so the upload completes rapidly while background H.264 proxy finishes
+  const fallbackDirectUrl = project.sourceUrl || `/media/projects/${project.id}/${targetFilename}`;
   if (waitIfFast) {
     const fastResult = await Promise.race([
       transcodePromise,
-      new Promise<undefined>((r) => setTimeout(() => r(undefined), 14000)),
+      new Promise<undefined>((r) => setTimeout(() => r(undefined), 3500)),
     ]);
     if (fastResult) {
       return { sourceUrl: fastResult, status: 'ready' };
     }
   }
 
-  return { sourceUrl: undefined, status: 'transcoding' };
+  return { sourceUrl: fallbackDirectUrl, status: 'transcoding' };
 }
 
 let cachedCaps: Omit<SystemCapabilities, 'geminiConfigured'> | null = null;
@@ -549,6 +551,16 @@ async function createServer() {
   app.get('/api/projects/:id', (req, res) => {
     const project = store.getProject(req.params.id);
     if (!project) return res.status(404).json({ error: 'Project not found' });
+    // Automatic stall recovery: if a project is marked 'analyzing' but no worker is running on the server, resume automatically
+    if (
+      project.status === 'analyzing' &&
+      !isPipelineRunning(project.id) &&
+      isGeminiConfigured() &&
+      project.sourcePath &&
+      fs.existsSync(project.sourcePath)
+    ) {
+      void runAnalysisPipeline(project.id);
+    }
     res.json({ ...project, isRunning: isPipelineRunning(project.id) });
   });
 
@@ -641,12 +653,15 @@ async function createServer() {
       return res.status(400).json({ error: 'Invalid upload metadata: filename and positive fileSize are required.' });
     }
 
-    const ext = path.extname(filename).toLowerCase();
-    if (!ALLOWED_EXTENSIONS.has(ext)) {
+    const rawExt = path.extname(filename).toLowerCase();
+    const isBlockedNonMedia =
+      rawExt && BLOCKED_NON_MEDIA_EXTENSIONS.has(rawExt) && !(mimeType && mimeType.toLowerCase().startsWith('video/'));
+    if (isBlockedNonMedia) {
       return res.status(400).json({
-        error: `Unsupported video format "${ext || 'unknown'}". Supported formats: MP4, MOV, MKV, WebM, M4V, AVI, 3GP, WMV, MPEG.`,
+        error: `Unsupported non-video file "${rawExt}". Please upload a valid video file.`,
       });
     }
+    const ext = rawExt || '.mp4';
 
     const settings = store.getSettings();
     const projectId = uuidv4();

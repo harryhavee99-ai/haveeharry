@@ -408,11 +408,23 @@ export function MotionStudioPage({
                 ] as const
               ).map(([key, label, min, max, step]) => (
                 <div key={key}>
-                  <div className="flex justify-between text-xs text-zinc-400 mb-1">
+                  <div className="flex items-center justify-between text-xs text-zinc-400 mb-1">
                     <span>{label}</span>
-                    <span className="font-mono tabular-nums text-zinc-200">
-                      {Number(grading[key]).toFixed(2)}
-                    </span>
+                    <input
+                      type="number"
+                      min={min}
+                      max={max}
+                      step={step}
+                      value={Number(Number(grading[key]).toFixed(2))}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        if (Number.isNaN(raw)) return;
+                        const clamped = Math.max(min, Math.min(max, raw));
+                        setGrading((g) => ({ ...g, [key]: Number(clamped.toFixed(2)) }));
+                      }}
+                      aria-label={label}
+                      className="w-18 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] text-right tabular-nums"
+                    />
                   </div>
                   <input
                     type="range"

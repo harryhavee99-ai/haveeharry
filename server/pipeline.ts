@@ -34,6 +34,8 @@ import {
   generateSampleSpokenAudio,
   parseTimestampedTranscriptLines,
   selectHighlightsWithGemini,
+  smartFormatCaptionText,
+  splitLongSegmentsIntoShortPhrases,
   transcribeAudioChunk,
   verifyHookCandidatesWithGemini,
   type RawCriterionRatings,
@@ -402,7 +404,8 @@ export function alignTranscriptWithVoiceActivity(
   totalDuration?: number
 ): TranscriptSegment[] {
   if (!segments || segments.length === 0) return [];
-  const sortedSegs = [...segments].sort((a, b) => a.start - b.start);
+  const preSplit = splitLongSegmentsIntoShortPhrases(segments, 5);
+  const sortedSegs = [...preSplit].sort((a, b) => a.start - b.start);
   const sortedSilences = [...(silences || [])]
     .filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start + 0.08)
     .sort((a, b) => a.start - b.start);
@@ -412,36 +415,36 @@ export function alignTranscriptWithVoiceActivity(
   return sortedSegs.map((seg, idx) => {
     let start = Math.max(prevEnd, Math.max(0, seg.start));
     const nextSegStart = idx < sortedSegs.length - 1 ? sortedSegs[idx + 1].start : maxDur;
-    let end = Math.min(maxDur, Math.max(start + 0.22, seg.end));
-    if (end > nextSegStart && nextSegStart > start + 0.2) {
+    let end = Math.min(maxDur, Math.max(start + 0.2, seg.end));
+    if (end > nextSegStart && nextSegStart > start + 0.18) {
       end = nextSegStart;
     }
 
     // 1. Trim leading silence if segment starts inside a silent gap before the voiceover actually speaks
     for (const sil of sortedSilences) {
-      if (sil.start <= start + 0.08 && sil.end > start && sil.end < end - 0.22) {
+      if (sil.start <= start + 0.08 && sil.end > start && sil.end < end - 0.2) {
         start = Number(sil.end.toFixed(3));
       }
     }
 
     // 2. Trim trailing silence if segment extends into dead air after the speaker finished the phrase
     for (const sil of sortedSilences) {
-      if (sil.start > start + 0.22 && sil.start < end && sil.end >= end - 0.08) {
+      if (sil.start > start + 0.2 && sil.start < end && sil.end >= end - 0.08) {
         end = Number(sil.start.toFixed(3));
       }
     }
 
     // 3. Distribute words across active vocal sub-islands if there are internal breath pauses inside [start, end]
     const internalSilences = sortedSilences.filter(
-      (sil) => sil.start > start + 0.16 && sil.end < end - 0.16 && sil.end - sil.start >= 0.16
+      (sil) => sil.start > start + 0.14 && sil.end < end - 0.14 && sil.end - sil.start >= 0.14
     );
 
-    const tokens = seg.text
-      .trim()
+    const cleanText = smartFormatCaptionText(seg.text);
+    const tokens = cleanText
       .split(/\s+/)
       .filter((w) => w.length > 0);
 
-    let words = buildWordTimings(seg.text, start, end);
+    let words = buildWordTimings(cleanText, start, end);
 
     if (internalSilences.length > 0 && tokens.length >= 2) {
       // Build active voiceover islands inside [start, end]
@@ -494,6 +497,7 @@ export function alignTranscriptWithVoiceActivity(
     prevEnd = end;
     return {
       ...seg,
+      text: cleanText,
       start: Number(start.toFixed(3)),
       end: Number(end.toFixed(3)),
       words,

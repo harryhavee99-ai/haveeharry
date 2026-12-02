@@ -296,49 +296,147 @@ export interface ChunkTranscriptionResult {
   segments: TranscriptSegment[];
 }
 
+export function smartFormatCaptionText(rawText: string): string {
+  let text = rawText.replace(/\s+/g, ' ').trim();
+  if (!text) return '';
+  // Normalize spacing before punctuation
+  text = text.replace(/\s+([,.;:!?؟۔])/g, '$1');
+  // Auto-capitalize first Latin letter of the phrase or after sentence-ending punctuation
+  text = text.replace(/(^|[.!?]\s+)([a-z])/g, (_m, prefix: string, ch: string) => `${prefix}${ch.toUpperCase()}`);
+  // Capitalize standalone English pronoun "i"
+  text = text.replace(/\bi\b/g, 'I');
+  return text;
+}
+
+/**
+ * Splits any segments longer than maxWords (default 5 words) into tight 3-5 word breath-group phrases
+ * with proportional syllable & punctuation timing so captions stay punchy and locked to voiceover cadence.
+ */
+export function splitLongSegmentsIntoShortPhrases(
+  segments: TranscriptSegment[],
+  maxWords = 5
+): TranscriptSegment[] {
+  const result: TranscriptSegment[] = [];
+  for (const seg of segments) {
+    const formattedText = smartFormatCaptionText(seg.text);
+    const tokens = formattedText.split(/\s+/).filter(Boolean);
+    if (tokens.length <= maxWords) {
+      result.push({
+        ...seg,
+        text: formattedText,
+        words: buildWordTimings(formattedText, seg.start, seg.end),
+      });
+      continue;
+    }
+
+    // Group tokens into 3-5 word phrases, preferring splits at internal punctuation or breath conjunctions
+    const subPhrases: string[][] = [];
+    let current: string[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      current.push(tok);
+      const remaining = tokens.length - 1 - i;
+      const hasPunct = /[,.;:!?؟۔—–\-]+["')\]}]*$/.test(tok);
+      const nextTok = remaining > 0 ? tokens[i + 1].toLowerCase() : '';
+      const isBreathConjunction =
+        current.length >= 3 &&
+        remaining >= 2 &&
+        /^(aur|lekin|magar|kyunke|kyunki|toh|phir|ya|ke|ki|jab|agar|and|but|because|so|then|when|if|or)$/.test(
+          nextTok
+        );
+
+      if (
+        (hasPunct && current.length >= 2 && remaining >= 2) ||
+        isBreathConjunction ||
+        (current.length >= 4 && remaining >= 3) ||
+        current.length >= maxWords
+      ) {
+        subPhrases.push(current);
+        current = [];
+      }
+    }
+    if (current.length > 0) {
+      if (subPhrases.length > 0 && current.length === 1 && subPhrases[subPhrases.length - 1].length < maxWords) {
+        subPhrases[subPhrases.length - 1].push(current[0]);
+      } else {
+        subPhrases.push(current);
+      }
+    }
+
+    const totalDur = Math.max(0.25, seg.end - seg.start);
+    const weights = subPhrases.map((grp) => {
+      const joined = grp.join(' ');
+      const punctBonus = /[.!?؟۔]$/.test(joined) ? 0.65 : /[,;:]$/.test(joined) ? 0.35 : 0.1;
+      return Math.max(1, grp.length * 0.9 + joined.length * 0.08 + punctBonus);
+    });
+    const sumW = weights.reduce((a, b) => a + b, 0);
+    let cursor = seg.start;
+
+    for (let k = 0; k < subPhrases.length; k++) {
+      const slot = (weights[k] / sumW) * totalDur;
+      const subStart = Number(cursor.toFixed(3));
+      const subEnd = Number(
+        (k === subPhrases.length - 1 ? seg.end : Math.min(seg.end, cursor + slot)).toFixed(3)
+      );
+      cursor += slot;
+      const subText = smartFormatCaptionText(subPhrases[k].join(' '));
+      result.push({
+        id: k === 0 ? seg.id : uuidv4(),
+        start: subStart,
+        end: Math.max(subStart + 0.18, subEnd),
+        speaker: seg.speaker,
+        text: subText,
+        words: buildWordTimings(subText, subStart, Math.max(subStart + 0.18, subEnd)),
+        chunkIndex: seg.chunkIndex,
+      });
+    }
+  }
+  return result;
+}
+
 function buildLanguageDirective(language: string): string {
   switch (language) {
     case 'hinglish':
       return [
-        'LANGUAGE & SCRIPT RULE (HIGH-END HINGLISH):',
+        'LANGUAGE & SCRIPT RULE (STUDIO-GRADE HINGLISH):',
         'Transcribe the spoken Hindi/Urdu/English speech verbatim in clean, natural HINGLISH (Latin/Roman alphabet mixing conversational Hindi and English exactly as spoken by modern Indian/South Asian creators).',
-        'Use natural, readable Roman spelling for Hindi words (e.g., "Aaj hum baat karenge kaise aap apne video captions ko high-end bana sakte hain") and standard English spelling for English words.',
-        'NEVER use Devanagari (हिन्दी) or Urdu Arabic script (اردو). Add crisp punctuation (?, !, ., ,) and natural capitalization.',
+        'Use consistent, readable Roman spelling for Hindi words (e.g., "Aaj hum baat karenge", "kaise aap apne video captions ko", "high-end bana sakte hain!") and standard English spelling for English words.',
+        'NEVER use Devanagari (हिन्दी) or Urdu Arabic script (اردو). Add smart punctuation (?, !, ., ,), auto-capitalize sentence starts, and split lines at every natural breath pause into tight 3 to 5 word phrases.',
       ].join(' ');
     case 'roman_ur':
       return [
-        'LANGUAGE & SCRIPT RULE (HIGH-END ROMAN URDU):',
+        'LANGUAGE & SCRIPT RULE (STUDIO-GRADE ROMAN URDU):',
         'Transcribe the spoken Urdu/Hindi/English speech verbatim in authentic, studio-grade ROMAN URDU (Latin alphabet used for Urdu).',
-        'Use natural Pakistani/South Asian Roman Urdu orthography (e.g., "Agar aap ko yeh video pasand aayi toh zaroor dekhein ke captions kaise kaam karte hain", using clear spellings like "hain", "mein", "aur", "kyunke", "lekin", "zaroor", "bohat", "aap").',
-        'Keep spoken English technical terms in clean English spelling. NEVER use Urdu Nastaliq/Arabic script (اردو) or Devanagari. Add accurate punctuation and capitalization.',
+        'Use natural Pakistani/South Asian Roman Urdu orthography (e.g., "Agar aap ko yeh video pasand aayi,", "toh zaroor dekhein", "ke captions kaise kaam karte hain!", using clean spellings like "hain", "mein", "aur", "kyunke", "lekin", "zaroor", "bohat", "aap", "bilkul").',
+        'Keep spoken English technical terms in clean English spelling. NEVER use Urdu Nastaliq/Arabic script (اردو) or Devanagari. Add smart punctuation (?, !, ., ,), auto-capitalize sentence starts, and split lines at breath pauses into 3 to 5 word phrases.',
       ].join(' ');
     case 'ur':
       return [
         'LANGUAGE & SCRIPT RULE (HIGH-END URDU NASTALIQ / اردو):',
         'Transcribe the spoken audio in authentic, grammatically accurate Urdu script (اردو / Nastaliq Arabic script).',
-        'Use proper Urdu spelling, spacing, and punctuation (۔ ، ؟ !). If the speaker uses English words, either transliterate them cleanly into Urdu script or keep short acronyms clear.',
+        'Use proper Urdu spelling, clean word spacing, and accurate Urdu punctuation (۔ ، ؟ !). Split lines at natural breath pauses into short 3 to 5 word phrases.',
       ].join(' ');
     case 'hi':
       return [
         'LANGUAGE & SCRIPT RULE (HINDI / हिन्दी):',
-        'Transcribe the spoken audio in clean, accurate Hindi Devanagari script (हिन्दी) with proper punctuation.',
+        'Transcribe the spoken audio in clean, accurate Hindi Devanagari script (हिन्दी) with proper punctuation and short 3 to 5 word breath phrases.',
       ].join(' ');
     case 'en':
       return [
         'LANGUAGE & SCRIPT RULE (ENGLISH):',
-        'Transcribe the spoken audio in clean English. If the speaker speaks Urdu or Hindi, translate/transcribe accurately into natural spoken English matching the exact phrase timing.',
+        'Transcribe the spoken audio in clean English with smart punctuation (?, !, ., ,), proper capitalization, and short 3 to 5 word phrases.',
       ].join(' ');
     case 'auto':
     default:
       if (language && language !== 'auto') {
-        return `Transcribe the spoken audio verbatim in language code "${language}" with accurate punctuation and capitalization.`;
+        return `Transcribe the spoken audio verbatim in language code "${language}" with smart punctuation, auto-capitalization, and short 3 to 5 word phrases.`;
       }
-      return 'Detect the spoken language automatically and transcribe verbatim in the original spoken language (for Urdu/Hindi mixed with English, you may use clean Roman Urdu / Hinglish or original script matching the speaker).';
+      return 'Detect the spoken language automatically and transcribe verbatim (for Urdu/Hindi mixed with English, use clean Roman Urdu / Hinglish or original script matching the speaker) with smart punctuation, auto-capitalization, and tight 3 to 5 word phrases.';
   }
 }
 
 /**
- * Splits plain untimestamped verbatim ASR text into natural 4-7 word breath-group segments
+ * Splits plain untimestamped verbatim ASR text into natural 3-5 word breath-group segments
  * distributed across [0, chunkDurationSeconds] according to syllable & punctuation weights.
  * Downstream `alignTranscriptWithVoiceActivity` in pipeline.ts then snaps these phrases directly
  * onto the actual FFmpeg voiceover waveform islands.
@@ -373,18 +471,20 @@ function segmentPlainTextIntoPhrases(
     const endsClause = /[,;:—–\-]+["')\]}]*$/.test(w);
     if (
       (endsSentence && current.length >= 2) ||
-      (endsClause && current.length >= 4) ||
-      current.length >= 6
+      (endsClause && current.length >= 3) ||
+      current.length >= 5
     ) {
-      phrases.push(current.join(' '));
+      phrases.push(smartFormatCaptionText(current.join(' ')));
       current = [];
     }
   }
   if (current.length > 0) {
-    if (phrases.length > 0 && current.length <= 2) {
-      phrases[phrases.length - 1] += ' ' + current.join(' ');
+    if (phrases.length > 0 && current.length === 1) {
+      phrases[phrases.length - 1] = smartFormatCaptionText(
+        phrases[phrases.length - 1] + ' ' + current.join(' ')
+      );
     } else {
-      phrases.push(current.join(' '));
+      phrases.push(smartFormatCaptionText(current.join(' ')));
     }
   }
 
@@ -394,7 +494,7 @@ function segmentPlainTextIntoPhrases(
   const phraseWeights = phrases.map((p) => {
     const wordCount = p.split(/\s+/).length;
     const charBonus = p.length * 0.08;
-    const pauseBonus = /[.!?؟۔]$/.test(p) ? 0.9 : /[,;:]$/.test(p) ? 0.45 : 0.2;
+    const pauseBonus = /[.!?؟۔]$/.test(p) ? 0.85 : /[,;:]$/.test(p) ? 0.45 : 0.2;
     return Math.max(1, wordCount * 0.85 + charBonus + pauseBonus);
   });
 
@@ -402,7 +502,7 @@ function segmentPlainTextIntoPhrases(
   // Estimate natural speech span (avoid stretching a 3-word sentence across 60 seconds)
   const estimatedSpeechSpan = Math.min(
     chunkDurationSeconds,
-    Math.max(Math.min(chunkDurationSeconds, 1.5), words.length * 0.44 + phrases.length * 0.35)
+    Math.max(Math.min(chunkDurationSeconds, 1.4), words.length * 0.42 + phrases.length * 0.3)
   );
   // If estimated speech is much shorter than chunkDurationSeconds, still cover up to 92% of chunk so voice activity aligner can map it across islands
   const usableDuration = Math.max(
@@ -415,17 +515,19 @@ function segmentPlainTextIntoPhrases(
 
   for (let i = 0; i < phrases.length; i++) {
     const slot = (phraseWeights[i] / totalWeight) * usableDuration;
-    const gap = i < phrases.length - 1 ? Math.min(0.14, slot * 0.08) : 0;
+    const gap = i < phrases.length - 1 ? Math.min(0.12, slot * 0.08) : 0;
     const localStart = Math.max(0, Math.min(chunkDurationSeconds - 0.15, cursor));
     const localEnd = Math.max(
-      localStart + 0.25,
-      Math.min(chunkDurationSeconds, cursor + Math.max(0.25, slot - gap))
+      localStart + 0.22,
+      Math.min(chunkDurationSeconds, cursor + Math.max(0.22, slot - gap))
     );
     cursor += slot;
 
     const absStart = Number((chunkOffsetSeconds + localStart).toFixed(3));
     const absEnd = Number((chunkOffsetSeconds + localEnd).toFixed(3));
-    const text = phrases[i].replace(/^(?:Speaker\s*\d+|Host|Guest)\s*:\s*/i, '').trim();
+    const text = smartFormatCaptionText(
+      phrases[i].replace(/^(?:Speaker\s*\d+|Host|Guest)\s*:\s*/i, '').trim()
+    );
     if (!text) continue;
 
     segments.push({
@@ -439,7 +541,7 @@ function segmentPlainTextIntoPhrases(
     });
   }
 
-  return segments;
+  return splitLongSegmentsIntoShortPhrases(segments, 5);
 }
 
 export function parseTimestampedTranscriptLines(
@@ -510,7 +612,7 @@ export function parseTimestampedTranscriptLines(
   }
 
   if (segments.length > 0) {
-    return segments;
+    return splitLongSegmentsIntoShortPhrases(segments, 5);
   }
 
   if (singleTsEntries.length > 0) {
@@ -518,24 +620,25 @@ export function parseTimestampedTranscriptLines(
       const curr = singleTsEntries[i];
       const nextStart = i + 1 < singleTsEntries.length ? singleTsEntries[i + 1].start : chunkDurationSeconds;
       const localStart = Math.max(0, Math.min(chunkDurationSeconds - 0.1, curr.start));
-      const estDur = Math.max(0.4, Math.min(4.5, curr.text.split(/\s+/).length * 0.45));
+      const estDur = Math.max(0.4, Math.min(3.2, curr.text.split(/\s+/).length * 0.42));
       const localEnd = Math.max(
-        localStart + 0.25,
+        localStart + 0.22,
         Math.min(chunkDurationSeconds, Math.min(nextStart - 0.04, localStart + estDur))
       );
       const absStart = Number((chunkOffsetSeconds + localStart).toFixed(3));
       const absEnd = Number((chunkOffsetSeconds + localEnd).toFixed(3));
+      const formatted = smartFormatCaptionText(curr.text);
       segments.push({
         id: uuidv4(),
         start: absStart,
         end: absEnd,
         speaker: curr.speaker,
-        text: curr.text,
-        words: buildWordTimings(curr.text, absStart, absEnd),
+        text: formatted,
+        words: buildWordTimings(formatted, absStart, absEnd),
         chunkIndex,
       });
     }
-    return segments;
+    return splitLongSegmentsIntoShortPhrases(segments, 5);
   }
 
   // 3. Fallback: If the ASR model returned clean spoken text without timestamp brackets,
@@ -587,11 +690,11 @@ export async function transcribeAudioChunk(params: {
                     text: [
                       languageDirective,
                       `Audio duration is ${params.chunkDurationSeconds.toFixed(2)} seconds (0.00 to ${params.chunkDurationSeconds.toFixed(2)}).`,
-                      `CRITICAL SYNC RULE: Split speech into short, tight phrase segments (1.2 to 3.8 seconds each, max 7 words per line).`,
+                      `CRITICAL SYNC RULE: Split speech into punchy, tight 3 to 5 word phrase segments (1.0 to 2.8 seconds each, max 5 words per line) at every natural breath pause.`,
                       `Set the start timestamp to the EXACT tenth-of-a-second when the speaker's voice begins the first syllable (do NOT include leading silence).`,
                       `Set the end timestamp to the EXACT tenth-of-a-second when the last syllable finishes (do NOT include trailing silence).`,
-                      `Format each spoken phrase on its own line with exact timestamps in seconds like:`,
-                      `[0.42 - 2.85] Speaker 1: Exact spoken words here.`,
+                      `Add smart punctuation (?, !, ., ,) and proper capitalization. Format each spoken phrase on its own line with exact timestamps in seconds like:`,
+                      `[0.42 - 2.15] Speaker 1: Exact spoken words here.`,
                       `Only transcribe words actually spoken in the audio. If there is silence or only music with no speech, respond with "[NO_SPEECH]".`,
                     ].join('\n'),
                   },
@@ -678,9 +781,10 @@ export async function transcribeAudioChunk(params: {
     languageDirective,
     'Transcribe only words genuinely spoken in the audio. NEVER invent or hallucinate speech.',
     `CRITICAL VOICEOVER SYNC RULES:`,
-    `1. Break speech into short, natural breath-group phrases of 1.2 to 4.0 seconds each (4 to 8 words per segment). Whenever the speaker pauses for breath (>0.2s), end the current segment and start a new segment after the pause.`,
+    `1. Break speech into punchy, tight breath-group phrases of 1.0 to 2.8 seconds each (3 to 5 words per segment). Whenever the speaker pauses for breath (>0.16s), end the current segment and start a new segment after the pause.`,
     `2. Set "start" to the exact moment the first syllable of the phrase becomes audible (NEVER start at 0.0 if there is leading music/silence before the voiceover starts).`,
     `3. Set "end" to the exact moment the final syllable of the phrase stops (NEVER stretch "end" across trailing silence).`,
+    `4. Apply smart punctuation (?, !, ., ,) and clean sentence capitalization.`,
     `If there is no spoken dialogue in this audio chunk, return an empty segments array.`,
   ].join('\n\n');
 
@@ -779,17 +883,17 @@ export async function transcribeAudioChunk(params: {
       : new Error('All transcription models were temporarily busy or rate-limited.');
   }
 
-  const segments: TranscriptSegment[] = (parsed.segments ?? [])
+  const rawSegments: TranscriptSegment[] = (parsed.segments ?? [])
     .filter((s) => s.text && s.text.trim().length > 0 && s.text.trim() !== '[NO_SPEECH]')
     .map((s) => {
       const localStart = Math.max(0, Math.min(params.chunkDurationSeconds - 0.1, Number(s.start) || 0));
       const localEnd = Math.max(
-        localStart + 0.25,
+        localStart + 0.22,
         Math.min(params.chunkDurationSeconds, Number(s.end) || localStart + 2)
       );
       const absStart = Number((params.chunkOffsetSeconds + localStart).toFixed(3));
       const absEnd = Number((params.chunkOffsetSeconds + localEnd).toFixed(3));
-      const cleanText = s.text.trim();
+      const cleanText = smartFormatCaptionText(s.text.trim());
       return {
         id: uuidv4(),
         start: absStart,
@@ -803,7 +907,7 @@ export async function transcribeAudioChunk(params: {
 
   return {
     detectedLanguage: parsed.detectedLanguage || (params.language === 'auto' ? 'en' : params.language),
-    segments,
+    segments: splitLongSegmentsIntoShortPhrases(rawSegments, 5),
   };
 }
 

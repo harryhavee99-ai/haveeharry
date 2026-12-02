@@ -728,6 +728,13 @@ export interface UploadProgressInfo {
 export const UPLOAD_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB high-speed proxy-safe chunks
 export const UPLOAD_PARALLEL_STREAMS = 3; // 3 concurrent upload streams for 3x-5x faster throughput
 
+export function getAdaptiveChunkSize(fileSize: number): number {
+  if (fileSize <= 80 * 1024 * 1024) {
+    return 2 * 1024 * 1024; // 2 MB chunks for fast progress and reliable proxy traversal on short/medium videos
+  }
+  return UPLOAD_CHUNK_SIZE; // 4 MB chunks for large multi-hundred-MB / multi-GB files
+}
+
 /**
  * High-speed parallel resumable chunked uploader capable of streaming multi-GB / 5-hour videos
  * with 3 concurrent streams, pause, resume, offline recovery, automatic per-chunk retry,
@@ -740,7 +747,7 @@ export function createResumableUploader(params: {
   onProgress: (info: UploadProgressInfo) => void;
 }): ResumableUploadController {
   const { file, analysisConfig, autoAnalyze = false, onProgress } = params;
-  const CHUNK_SIZE = UPLOAD_CHUNK_SIZE;
+  const CHUNK_SIZE = getAdaptiveChunkSize(file.size);
   const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
   const parallelStreams = Math.min(UPLOAD_PARALLEL_STREAMS, totalChunks);
 
@@ -996,6 +1003,7 @@ export function createResumableUploader(params: {
       activeXhrs.add(xhr);
       xhr.open('POST', `/api/uploads/${projectId}/chunk/${chunkIdx}`, true);
       xhr.withCredentials = true;
+      xhr.timeout = 40_000; // 40s per-chunk timeout prevents indefinite stalls on proxy hiccups
       xhr.setRequestHeader('Content-Type', 'application/octet-stream');
 
       let lastProgressEmit = 0;
@@ -1027,6 +1035,11 @@ export function createResumableUploader(params: {
       xhr.onerror = () => {
         cleanup();
         reject(new Error(`Network error while uploading chunk ${chunkIdx + 1}`));
+      };
+
+      xhr.ontimeout = () => {
+        cleanup();
+        reject(new Error(`Chunk ${chunkIdx + 1} timed out after 40s — auto-retrying`));
       };
 
       xhr.onabort = () => {

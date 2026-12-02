@@ -18,6 +18,11 @@ import {
   Layout,
   Play,
   RotateCcw,
+  Plus,
+  Trash2,
+  Wand2,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import type {
   CaptionAlignment,
@@ -154,6 +159,91 @@ function rebuildWordTimings(seg: TranscriptSegment, nextText: string): Transcrip
   };
 }
 
+function smartFormatAndSplitClientSegments(
+  segments: TranscriptSegment[],
+  maxWords = 5
+): TranscriptSegment[] {
+  const formatLine = (raw: string) => {
+    let t = raw.replace(/\s+/g, ' ').trim();
+    if (!t) return '';
+    t = t.replace(/\s+([,.;:!?؟۔])/g, '$1');
+    t = t.replace(/(^|[.!?]\s+)([a-z])/g, (_m, p: string, c: string) => `${p}${c.toUpperCase()}`);
+    t = t.replace(/\bi\b/g, 'I');
+    return t;
+  };
+
+  const out: TranscriptSegment[] = [];
+  for (const seg of segments) {
+    const clean = formatLine(seg.text);
+    const tokens = clean ? clean.split(' ') : [];
+    if (tokens.length <= maxWords) {
+      out.push(rebuildWordTimings({ ...seg, text: clean }, clean));
+      continue;
+    }
+
+    const groups: string[][] = [];
+    let cur: string[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      cur.push(tok);
+      const rem = tokens.length - 1 - i;
+      const hasPunct = /[,.;:!?؟۔—–\-]+["')\]}]*$/.test(tok);
+      const nextTok = rem > 0 ? tokens[i + 1].toLowerCase() : '';
+      const isBreathConj =
+        cur.length >= 3 &&
+        rem >= 2 &&
+        /^(aur|lekin|magar|kyunke|kyunki|toh|phir|ya|ke|ki|jab|agar|and|but|because|so|then|when|if|or)$/.test(
+          nextTok
+        );
+      if (
+        (hasPunct && cur.length >= 2 && rem >= 2) ||
+        isBreathConj ||
+        (cur.length >= 4 && rem >= 3) ||
+        cur.length >= maxWords
+      ) {
+        groups.push(cur);
+        cur = [];
+      }
+    }
+    if (cur.length > 0) {
+      if (groups.length > 0 && cur.length === 1 && groups[groups.length - 1].length < maxWords) {
+        groups[groups.length - 1].push(cur[0]);
+      } else {
+        groups.push(cur);
+      }
+    }
+
+    const totalDur = Math.max(0.25, seg.end - seg.start);
+    const weights = groups.map((g) => {
+      const joined = g.join(' ');
+      const pBonus = /[.!?؟۔]$/.test(joined) ? 0.65 : /[,;:]$/.test(joined) ? 0.35 : 0.1;
+      return Math.max(1, g.length * 0.9 + joined.length * 0.08 + pBonus);
+    });
+    const sumW = weights.reduce((a, b) => a + b, 0);
+    let cursor = seg.start;
+
+    groups.forEach((g, gIdx) => {
+      const slot = (weights[gIdx] / sumW) * totalDur;
+      const subStart = Number(cursor.toFixed(3));
+      const subEnd = Number(
+        (gIdx === groups.length - 1 ? seg.end : Math.min(seg.end, cursor + slot)).toFixed(3)
+      );
+      cursor += slot;
+      const phraseText = formatLine(g.join(' '));
+      const baseSeg: TranscriptSegment = {
+        ...seg,
+        id: gIdx === 0 ? seg.id : `${seg.id}_sub${gIdx}_${Date.now()}`,
+        start: subStart,
+        end: Math.max(subStart + 0.18, subEnd),
+        text: phraseText,
+        words: [],
+      };
+      out.push(rebuildWordTimings(baseSeg, phraseText));
+    });
+  }
+  return out.sort((a, b) => a.start - b.start);
+}
+
 export function CaptionStudioPage({
   project,
   clipId,
@@ -212,10 +302,22 @@ export function CaptionStudioPage({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  // Manual Caption Line & Word Authoring State
+  const [newSegStartSec, setNewSegStartSec] = useState<number>(0);
+  const [newSegEndSec, setNewSegEndSec] = useState<number>(2.2);
+  const [newSegSpeaker, setNewSegSpeaker] = useState<string>('Speaker 1');
+  const [newSegText, setNewSegText] = useState<string>('');
+  const [expandedWordSegIds, setExpandedWordSegIds] = useState<Record<string, boolean>>({});
+  const [newWordDrafts, setNewWordDrafts] = useState<
+    Record<string, { word: string; start: number; end: number }>
+  >({});
+
   useEffect(() => {
     if (sourceClip) {
       setStyle({ ...sourceClip.captionStyle });
       setEditedSegments(sourceClip.customSegments ?? null);
+      setNewSegStartSec(0);
+      setNewSegEndSec(Math.min(2.2, Math.max(0.5, sourceClip.duration)));
     }
   }, [sourceClip?.id]);
 
@@ -1245,11 +1347,25 @@ export function CaptionStudioPage({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
                 <div className="p-3.5 rounded-lg bg-[#0A130E] border border-[#D4AF37]/15 space-y-2.5">
-                  <div className="flex items-center justify-between text-xs">
+                  <div className="flex items-center justify-between gap-2 text-xs">
                     <span className="text-zinc-300 font-medium">Global Caption Sync Offset</span>
-                    <span className="font-mono text-[#F5C451] tabular-nums font-semibold">
-                      {style.timingOffsetMs > 0 ? `+${style.timingOffsetMs}` : style.timingOffsetMs} ms
-                    </span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        min={-2000}
+                        max={2000}
+                        step={10}
+                        value={style.timingOffsetMs}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          const clamped = Number.isNaN(raw) ? 0 : Math.max(-2000, Math.min(2000, raw));
+                          setStyle((s) => ({ ...s, timingOffsetMs: clamped }));
+                        }}
+                        aria-label="Global caption sync offset in milliseconds"
+                        className="w-18 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/30 font-mono text-xs text-[#F5C451] text-right tabular-nums"
+                      />
+                      <span className="font-mono text-[11px] text-zinc-400">ms</span>
+                    </div>
                   </div>
                   <input
                     type="range"
@@ -1293,14 +1409,25 @@ export function CaptionStudioPage({
                 </div>
 
                 <div className="p-3.5 rounded-lg bg-[#0A130E] border border-[#D4AF37]/15 space-y-2.5">
-                  <div className="flex items-center justify-between text-xs">
+                  <div className="flex items-center justify-between gap-2 text-xs">
                     <span className="text-zinc-300 font-medium">Vocal Onset Lead-In (Word Lock)</span>
-                    <span className="font-mono text-emerald-300 tabular-nums font-semibold">
-                      {(style.wordLeadInMs ?? 35) > 0
-                        ? `+${style.wordLeadInMs ?? 35}`
-                        : (style.wordLeadInMs ?? 35)}{' '}
-                      ms
-                    </span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        min={-150}
+                        max={150}
+                        step={5}
+                        value={style.wordLeadInMs ?? 35}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          const clamped = Number.isNaN(raw) ? 35 : Math.max(-150, Math.min(150, raw));
+                          setStyle((s) => ({ ...s, wordLeadInMs: clamped }));
+                        }}
+                        aria-label="Vocal onset lead-in in milliseconds"
+                        className="w-16 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/30 font-mono text-xs text-emerald-300 text-right tabular-nums"
+                      />
+                      <span className="font-mono text-[11px] text-zinc-400">ms</span>
+                    </div>
                   </div>
                   <input
                     type="range"
@@ -1386,11 +1513,24 @@ export function CaptionStudioPage({
               {/* Animation Dynamics Sliders (Wave Height, Speed, Active Word Scale, Glow Intensity) */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-[#D4AF37]/12">
                 <div>
-                  <div className="flex justify-between text-xs text-zinc-300 mb-1">
+                  <div className="flex justify-between items-center text-xs text-zinc-300 mb-1">
                     <span>Wave / Bounce Amplitude (Motion Height)</span>
-                    <span className="font-mono tabular-nums text-[#F5C451]">
-                      {style.waveAmplitude ?? 7}px
-                    </span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        min={0}
+                        max={32}
+                        step={1}
+                        value={style.waveAmplitude ?? 7}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          const clamped = Number.isNaN(raw) ? 7 : Math.max(0, Math.min(32, raw));
+                          setStyle((s) => ({ ...s, waveAmplitude: clamped }));
+                        }}
+                        className="w-14 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] text-right tabular-nums"
+                      />
+                      <span className="font-mono text-[11px] text-zinc-400">px</span>
+                    </div>
                   </div>
                   <input
                     type="range"
@@ -1406,11 +1546,24 @@ export function CaptionStudioPage({
                 </div>
 
                 <div>
-                  <div className="flex justify-between text-xs text-zinc-300 mb-1">
+                  <div className="flex justify-between items-center text-xs text-zinc-300 mb-1">
                     <span>Animation Speed (Wave &amp; Pop Tempo)</span>
-                    <span className="font-mono tabular-nums text-[#F5C451]">
-                      {(style.animationSpeed ?? 1.0).toFixed(2)}x
-                    </span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        min={0.2}
+                        max={3.0}
+                        step={0.05}
+                        value={Number((style.animationSpeed ?? 1.0).toFixed(2))}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          const clamped = Number.isNaN(raw) ? 1.0 : Math.max(0.2, Math.min(3.0, raw));
+                          setStyle((s) => ({ ...s, animationSpeed: clamped }));
+                        }}
+                        className="w-16 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] text-right tabular-nums"
+                      />
+                      <span className="font-mono text-[11px] text-zinc-400">×</span>
+                    </div>
                   </div>
                   <input
                     type="range"
@@ -1426,11 +1579,24 @@ export function CaptionStudioPage({
                 </div>
 
                 <div>
-                  <div className="flex justify-between text-xs text-zinc-300 mb-1">
+                  <div className="flex justify-between items-center text-xs text-zinc-300 mb-1">
                     <span>Active Spoken Word Pop Scale</span>
-                    <span className="font-mono tabular-nums text-zinc-200">
-                      {Math.round((style.activeWordScale ?? 1.1) * 100)}%
-                    </span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        min={80}
+                        max={160}
+                        step={1}
+                        value={Math.round((style.activeWordScale ?? 1.1) * 100)}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          const clamped = Number.isNaN(raw) ? 110 : Math.max(80, Math.min(160, raw));
+                          setStyle((s) => ({ ...s, activeWordScale: Number((clamped / 100).toFixed(2)) }));
+                        }}
+                        className="w-16 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] text-right tabular-nums"
+                      />
+                      <span className="font-mono text-[11px] text-zinc-400">%</span>
+                    </div>
                   </div>
                   <input
                     type="range"
@@ -1919,11 +2085,24 @@ export function CaptionStudioPage({
                 </div>
 
                 <div>
-                  <div className="flex justify-between text-xs text-zinc-400 mb-1">
+                  <div className="flex justify-between items-center text-xs text-zinc-400 mb-1">
                     <span>Letter Spacing (Tracking)</span>
-                    <span className="font-mono tabular-nums text-zinc-200">
-                      {style.letterSpacing ?? 0}px
-                    </span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        min={-4}
+                        max={16}
+                        step={0.5}
+                        value={style.letterSpacing ?? 0}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          const clamped = Number.isNaN(raw) ? 0 : Math.max(-4, Math.min(16, raw));
+                          setStyle((s) => ({ ...s, letterSpacing: clamped }));
+                        }}
+                        className="w-14 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-zinc-200 text-right tabular-nums"
+                      />
+                      <span className="font-mono text-[11px] text-zinc-400">px</span>
+                    </div>
                   </div>
                   <input
                     type="range"
@@ -1939,11 +2118,24 @@ export function CaptionStudioPage({
                 </div>
 
                 <div>
-                  <div className="flex justify-between text-xs text-zinc-400 mb-1">
+                  <div className="flex justify-between items-center text-xs text-zinc-400 mb-1">
                     <span>Word Spacing Gap</span>
-                    <span className="font-mono tabular-nums text-zinc-200">
-                      {style.wordSpacing ?? 4}px
-                    </span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        min={0}
+                        max={32}
+                        step={1}
+                        value={style.wordSpacing ?? 4}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          const clamped = Number.isNaN(raw) ? 4 : Math.max(0, Math.min(32, raw));
+                          setStyle((s) => ({ ...s, wordSpacing: clamped }));
+                        }}
+                        className="w-14 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-zinc-200 text-right tabular-nums"
+                      />
+                      <span className="font-mono text-[11px] text-zinc-400">px</span>
+                    </div>
                   </div>
                   <input
                     type="range"
@@ -1959,11 +2151,24 @@ export function CaptionStudioPage({
                 </div>
 
                 <div>
-                  <div className="flex justify-between text-xs text-zinc-400 mb-1">
+                  <div className="flex justify-between items-center text-xs text-zinc-400 mb-1">
                     <span>Line Spacing</span>
-                    <span className="font-mono tabular-nums text-zinc-200">
-                      {style.lineSpacing.toFixed(2)}
-                    </span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        min={0.8}
+                        max={2.4}
+                        step={0.05}
+                        value={Number(style.lineSpacing.toFixed(2))}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          const clamped = Number.isNaN(raw) ? 1.15 : Math.max(0.8, Math.min(2.4, raw));
+                          setStyle((s) => ({ ...s, lineSpacing: clamped }));
+                        }}
+                        className="w-16 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-zinc-200 text-right tabular-nums"
+                      />
+                      <span className="font-mono text-[11px] text-zinc-400">×</span>
+                    </div>
                   </div>
                   <input
                     type="range"
@@ -2173,11 +2378,28 @@ export function CaptionStudioPage({
                 </div>
 
                 <div>
-                  <div className="flex justify-between text-xs text-zinc-400 mb-1">
+                  <div className="flex justify-between items-center text-xs text-zinc-400 mb-1">
                     <span>Backdrop Corner Radius &amp; Padding</span>
-                    <span className="font-mono tabular-nums text-zinc-200">
-                      {style.backgroundRadius ?? 10}px
-                    </span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        min={0}
+                        max={36}
+                        step={1}
+                        value={style.backgroundRadius ?? 10}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          const clamped = Number.isNaN(raw) ? 10 : Math.max(0, Math.min(36, raw));
+                          setStyle((s) => ({
+                            ...s,
+                            backgroundRadius: clamped,
+                            backgroundPadding: Math.max(6, Math.round(clamped * 0.8 + 4)),
+                          }));
+                        }}
+                        className="w-14 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-zinc-200 text-right tabular-nums"
+                      />
+                      <span className="font-mono text-[11px] text-zinc-400">px</span>
+                    </div>
                   </div>
                   <input
                     type="range"
@@ -2197,11 +2419,25 @@ export function CaptionStudioPage({
                 </div>
 
                 <div>
-                  <div className="flex justify-between text-xs text-zinc-400 mb-1">
+                  <div className="flex justify-between items-center text-xs text-zinc-400 mb-1">
                     <span>Vertical Screen Position (Top → Bottom)</span>
-                    <span className="font-mono tabular-nums text-[#F5C451]">
-                      {style.verticalOffset}%
-                    </span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        min={4}
+                        max={96}
+                        step={1}
+                        value={style.verticalOffset}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          const v = Number.isNaN(raw) ? 80 : Math.max(4, Math.min(96, raw));
+                          const pos: CaptionPosition = v < 35 ? 'top' : v < 65 ? 'middle' : 'bottom';
+                          setStyle((s) => ({ ...s, verticalOffset: v, position: pos }));
+                        }}
+                        className="w-15 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] text-right tabular-nums"
+                      />
+                      <span className="font-mono text-[11px] text-zinc-400">%</span>
+                    </div>
                   </div>
                   <input
                     type="range"
@@ -2219,11 +2455,24 @@ export function CaptionStudioPage({
                 </div>
 
                 <div>
-                  <div className="flex justify-between text-xs text-zinc-400 mb-1">
+                  <div className="flex justify-between items-center text-xs text-zinc-400 mb-1">
                     <span>Horizontal Screen Position (Left → Right)</span>
-                    <span className="font-mono tabular-nums text-[#F5C451]">
-                      {style.horizontalOffset ?? 50}%
-                    </span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        min={10}
+                        max={90}
+                        step={1}
+                        value={style.horizontalOffset ?? 50}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          const clamped = Number.isNaN(raw) ? 50 : Math.max(10, Math.min(90, raw));
+                          setStyle((s) => ({ ...s, horizontalOffset: clamped }));
+                        }}
+                        className="w-15 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] text-right tabular-nums"
+                      />
+                      <span className="font-mono text-[11px] text-zinc-400">%</span>
+                    </div>
                   </div>
                   <input
                     type="range"
@@ -2239,9 +2488,24 @@ export function CaptionStudioPage({
                 </div>
 
                 <div>
-                  <div className="flex justify-between text-xs text-zinc-400 mb-1">
+                  <div className="flex justify-between items-center text-xs text-zinc-400 mb-1">
                     <span>Words Per Line</span>
-                    <span className="font-mono tabular-nums text-zinc-200">{style.wordsPerLine}</span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        min={1}
+                        max={12}
+                        step={1}
+                        value={style.wordsPerLine}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          const clamped = Number.isNaN(raw) ? 4 : Math.max(1, Math.min(12, Math.round(raw)));
+                          setStyle((s) => ({ ...s, wordsPerLine: clamped }));
+                        }}
+                        className="w-14 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-zinc-200 text-right tabular-nums"
+                      />
+                      <span className="font-mono text-[11px] text-zinc-400">words</span>
+                    </div>
                   </div>
                   <input
                     type="range"
@@ -2308,103 +2572,556 @@ export function CaptionStudioPage({
             </div>
           )}
 
-          {/* SECTION 6: Interactive Caption Words & Per-Segment Timestamp Sync Editor */}
+          {/* SECTION 6: Interactive Caption Words, Manual Line/Word Authoring & Per-Segment Timestamp Sync Editor */}
           {showSection('words') && (
-            <div className="p-5 rounded-xl studio-panel space-y-3">
-              <div className="flex items-center justify-between">
+            <div className="p-5 rounded-xl studio-panel space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Edit3 className="w-4 h-4 text-[#F5C451]" />
                   <div>
                     <h2 className="font-display text-sm font-semibold text-white">
-                      Edit Caption Words &amp; Segment Timestamps ({baseSegments.length} segments)
+                      Edit Caption Lines, Words &amp; Exact Timestamps ({baseSegments.length} segments)
                     </h2>
                     <p className="text-[11px] text-zinc-400">
-                      Click any timestamp to jump the video preview directly to that spoken line.
+                      Type exact start/end seconds, add new lines or words at any timestamp, or auto-format into 3–5 word phrases.
                     </p>
                   </div>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const formatted = smartFormatAndSplitClientSegments(baseSegments, 5);
+                    setEditedSegments(formatted);
+                    setFeedback(
+                      `Smart Formatted & Split into ${formatted.length} punchy 3–5 word phrases with auto-capitalization & punctuation.`
+                    );
+                    setTimeout(() => setFeedback(null), 3200);
+                  }}
+                  disabled={baseSegments.length === 0}
+                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#059669]/22 hover:bg-[#059669]/35 border border-[#10B981]/45 text-xs font-semibold text-emerald-200 disabled:opacity-40"
+                >
+                  <Wand2 className="w-3.5 h-3.5 text-[#F5C451]" />
+                  Smart Format &amp; Split (3–5 Words)
+                </button>
               </div>
 
-              <div className="space-y-2.5 max-h-[380px] overflow-y-auto pr-1 overscroll-contain">
+              {/* Manual "+ Add Caption Line at Custom Timestamp" Bar */}
+              <div className="p-3.5 rounded-xl bg-[#0A140F] border border-[#10B981]/35 space-y-2.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-emerald-300 flex items-center gap-1.5">
+                    <Plus className="w-3.5 h-3.5 text-[#F5C451]" />
+                    Add New Caption Line Manually (Relative to Clip Start 0.00s)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const playheadRel =
+                        typeof seekTime === 'number' && Number.isFinite(seekTime)
+                          ? Number(seekTime.toFixed(2))
+                          : baseSegments.length > 0
+                            ? Number(
+                                Math.max(0, baseSegments[baseSegments.length - 1].end - sourceClip.startTime).toFixed(2)
+                              )
+                            : 0;
+                      setNewSegStartSec(playheadRel);
+                      setNewSegEndSec(Number((playheadRel + 2.0).toFixed(2)));
+                    }}
+                    className="text-[11px] text-[#F5C451] hover:underline font-mono"
+                  >
+                    Use Last / Playhead Timestamp
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 items-end">
+                  <div>
+                    <label className="block text-[10px] text-zinc-400 mb-1">Start (sec)</label>
+                    <input
+                      type="number"
+                      step={0.05}
+                      min={0}
+                      max={Math.max(1, sourceClip.duration)}
+                      value={newSegStartSec}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        setNewSegStartSec(Number.isNaN(raw) ? 0 : Math.max(0, raw));
+                      }}
+                      className="w-full h-8 px-2 rounded-lg bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-xs text-[#F5C451] tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-zinc-400 mb-1">End (sec)</label>
+                    <input
+                      type="number"
+                      step={0.05}
+                      min={0.1}
+                      max={Math.max(1, sourceClip.duration + 30)}
+                      value={newSegEndSec}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        setNewSegEndSec(Number.isNaN(raw) ? newSegStartSec + 2 : Math.max(0.1, raw));
+                      }}
+                      className="w-full h-8 px-2 rounded-lg bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-xs text-[#F5C451] tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-zinc-400 mb-1">Speaker</label>
+                    <input
+                      type="text"
+                      value={newSegSpeaker}
+                      onChange={(e) => setNewSegSpeaker(e.target.value)}
+                      placeholder="Speaker 1"
+                      className="w-full h-8 px-2 rounded-lg bg-[#070E0A] border border-[#D4AF37]/20 text-xs text-white"
+                    />
+                  </div>
+                  <div className="col-span-2">
+                    <label className="block text-[10px] text-zinc-400 mb-1">
+                      Caption Words (Hinglish / Roman Urdu / اردو / English)
+                    </label>
+                    <input
+                      type="text"
+                      dir={isRtlText(newSegText) ? 'rtl' : 'ltr'}
+                      value={newSegText}
+                      onChange={(e) => setNewSegText(e.target.value)}
+                      placeholder="Type new caption phrase (3–5 words)..."
+                      className="w-full h-8 px-2.5 rounded-lg bg-[#070E0A] border border-[#D4AF37]/25 text-xs text-white focus:outline-none focus:border-[#10B981]"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const clean = newSegText.trim();
+                      if (!clean) {
+                        setErrorMsg('Please enter caption text before adding a new caption line.');
+                        return;
+                      }
+                      setErrorMsg(null);
+                      const absStart = Number((sourceClip.startTime + Math.max(0, newSegStartSec)).toFixed(3));
+                      const absEnd = Number(
+                        (
+                          sourceClip.startTime +
+                          Math.max(newSegStartSec + 0.25, newSegEndSec)
+                        ).toFixed(3)
+                      );
+                      const segId = `manual_seg_${Date.now()}`;
+                      const createdSeg = rebuildWordTimings(
+                        {
+                          id: segId,
+                          chunkIndex: 0,
+                          start: absStart,
+                          end: absEnd,
+                          speaker: newSegSpeaker.trim() || 'Speaker 1',
+                          text: clean,
+                          words: [],
+                        },
+                        clean
+                      );
+                      setEditedSegments((prev) => {
+                        const list = prev ? [...prev] : baseSegments.map((s) => ({ ...s }));
+                        return [...list, createdSeg].sort((a, b) => a.start - b.start);
+                      });
+                      setNewSegText('');
+                      const nextStart = Number(Math.max(0, absEnd - sourceClip.startTime).toFixed(2));
+                      setNewSegStartSec(nextStart);
+                      setNewSegEndSec(Number((nextStart + 2.0).toFixed(2)));
+                      setSeekTime(Number(Math.max(0, absStart - sourceClip.startTime).toFixed(2)));
+                    }}
+                    className="studio-btn-primary h-8 px-3 rounded-lg text-xs font-semibold text-white inline-flex items-center justify-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add Line
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-2.5 max-h-[460px] overflow-y-auto pr-1 overscroll-contain">
                 {baseSegments.length === 0 ? (
                   <p className="text-xs text-zinc-500 py-4 text-center">
-                    No transcript segments found for this video yet.
+                    No transcript segments found yet. Use &ldquo;Add New Caption Line Manually&rdquo; above or click &ldquo;Analyze Clip Audio&rdquo;.
                   </p>
                 ) : (
                   baseSegments.map((seg, idx) => {
-                    const relSegStart = Math.max(0, seg.start - sourceClip.startTime);
+                    const relSegStart = Number(Math.max(0, seg.start - sourceClip.startTime).toFixed(2));
+                    const relSegEnd = Number(Math.max(relSegStart + 0.2, seg.end - sourceClip.startTime).toFixed(2));
+                    const isWordsOpen = Boolean(expandedWordSegIds[seg.id]);
+                    const wordDraft = newWordDrafts[seg.id] ?? {
+                      word: '',
+                      start: relSegStart,
+                      end: Number((relSegStart + 0.35).toFixed(2)),
+                    };
+
                     return (
                       <div
                         key={seg.id}
-                        className="flex flex-col sm:flex-row sm:items-center gap-2 p-2.5 rounded-lg bg-[#0A130E] border border-[#D4AF37]/14"
+                        className="p-2.5 rounded-lg bg-[#0A130E] border border-[#D4AF37]/16 space-y-2"
                       >
-                        <button
-                          type="button"
-                          onClick={() => setSeekTime(Number(relSegStart.toFixed(2)))}
-                          title="Jump video preview to this line"
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-[#132219] hover:bg-[#192E22] border border-[#10B981]/30 font-mono text-[11px] text-[#F5C451] tabular-nums shrink-0"
-                        >
-                          <Play className="w-3 h-3 text-[#10B981]" />
-                          {formatTimecode(relSegStart, true)}
-                        </button>
-
-                        <input
-                          type="text"
-                          dir={isRtlText(seg.text) ? 'rtl' : 'ltr'}
-                          value={seg.text}
-                          onChange={(e) => {
-                            const nextVal = e.target.value;
-                            setEditedSegments((prev) => {
-                              const list = prev ? [...prev] : baseSegments.map((s) => ({ ...s }));
-                              list[idx] = rebuildWordTimings(list[idx], nextVal);
-                              return list;
-                            });
-                          }}
-                          className="flex-1 h-9 px-3 rounded-lg bg-[#0C1510] border border-[#D4AF37]/18 text-xs text-white focus:outline-none focus:border-[#D4AF37]"
-                        />
-
-                        <div className="flex items-center gap-1 shrink-0">
+                        <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
-                            title="Shift this line 100ms earlier"
-                            onClick={() => {
+                            onClick={() => setSeekTime(relSegStart)}
+                            title="Jump video preview to this line"
+                            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md bg-[#132219] hover:bg-[#192E22] border border-[#10B981]/30 font-mono text-[11px] text-[#F5C451] tabular-nums shrink-0"
+                          >
+                            <Play className="w-3 h-3 text-[#10B981]" />
+                            {formatTimecode(relSegStart, true)}
+                          </button>
+
+                          {/* Direct Manual Start & End Seconds Inputs */}
+                          <div className="flex items-center gap-1 shrink-0" title="Segment start and end time in seconds (relative to clip start)">
+                            <input
+                              type="number"
+                              step={0.05}
+                              min={0}
+                              value={relSegStart}
+                              onChange={(e) => {
+                                const raw = Number(e.target.value);
+                                if (Number.isNaN(raw)) return;
+                                const nextAbsStart = Number((sourceClip.startTime + Math.max(0, raw)).toFixed(3));
+                                setEditedSegments((prev) => {
+                                  const list = prev ? [...prev] : baseSegments.map((s) => ({ ...s }));
+                                  const cur = list[idx];
+                                  const safeEnd = Math.max(nextAbsStart + 0.2, cur.end);
+                                  list[idx] = rebuildWordTimings(
+                                    { ...cur, start: nextAbsStart, end: safeEnd },
+                                    cur.text
+                                  );
+                                  return list;
+                                });
+                              }}
+                              aria-label="Segment start time in seconds"
+                              className="w-16 h-8 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] text-right tabular-nums"
+                            />
+                            <span className="text-zinc-500 font-mono text-[10px]">→</span>
+                            <input
+                              type="number"
+                              step={0.05}
+                              min={0.1}
+                              value={relSegEnd}
+                              onChange={(e) => {
+                                const raw = Number(e.target.value);
+                                if (Number.isNaN(raw)) return;
+                                const nextAbsEnd = Number((sourceClip.startTime + Math.max(0.2, raw)).toFixed(3));
+                                setEditedSegments((prev) => {
+                                  const list = prev ? [...prev] : baseSegments.map((s) => ({ ...s }));
+                                  const cur = list[idx];
+                                  const safeEnd = Math.max(cur.start + 0.2, nextAbsEnd);
+                                  list[idx] = rebuildWordTimings(
+                                    { ...cur, end: safeEnd },
+                                    cur.text
+                                  );
+                                  return list;
+                                });
+                              }}
+                              aria-label="Segment end time in seconds"
+                              className="w-16 h-8 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-emerald-300 text-right tabular-nums"
+                            />
+                            <span className="text-[10px] font-mono text-zinc-500">s</span>
+                          </div>
+
+                          <input
+                            type="text"
+                            dir={isRtlText(seg.text) ? 'rtl' : 'ltr'}
+                            value={seg.text}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
                               setEditedSegments((prev) => {
                                 const list = prev ? [...prev] : baseSegments.map((s) => ({ ...s }));
-                                const cur = list[idx];
-                                const nextStart = Math.max(0, Number((cur.start - 0.1).toFixed(3)));
-                                const nextEnd = Math.max(nextStart + 0.25, Number((cur.end - 0.1).toFixed(3)));
-                                list[idx] = rebuildWordTimings(
-                                  { ...cur, start: nextStart, end: nextEnd },
-                                  cur.text
-                                );
+                                list[idx] = rebuildWordTimings(list[idx], nextVal);
                                 return list;
                               });
                             }}
-                            className="h-8 px-2 rounded bg-[#0E1913] hover:bg-[#16271E] border border-white/10 font-mono text-[10px] text-zinc-300"
-                          >
-                            -0.1s
-                          </button>
-                          <button
-                            type="button"
-                            title="Shift this line 100ms later"
-                            onClick={() => {
-                              setEditedSegments((prev) => {
-                                const list = prev ? [...prev] : baseSegments.map((s) => ({ ...s }));
-                                const cur = list[idx];
-                                const nextStart = Number((cur.start + 0.1).toFixed(3));
-                                const nextEnd = Number((cur.end + 0.1).toFixed(3));
-                                list[idx] = rebuildWordTimings(
-                                  { ...cur, start: nextStart, end: nextEnd },
-                                  cur.text
-                                );
-                                return list;
-                              });
-                            }}
-                            className="h-8 px-2 rounded bg-[#0E1913] hover:bg-[#16271E] border border-white/10 font-mono text-[10px] text-zinc-300"
-                          >
-                            +0.1s
-                          </button>
+                            className="flex-1 min-w-[160px] h-8 px-2.5 rounded-lg bg-[#0C1510] border border-[#D4AF37]/18 text-xs text-white focus:outline-none focus:border-[#D4AF37]"
+                          />
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              title="Shift this line 100ms earlier"
+                              onClick={() => {
+                                setEditedSegments((prev) => {
+                                  const list = prev ? [...prev] : baseSegments.map((s) => ({ ...s }));
+                                  const cur = list[idx];
+                                  const nextStart = Math.max(0, Number((cur.start - 0.1).toFixed(3)));
+                                  const nextEnd = Math.max(nextStart + 0.2, Number((cur.end - 0.1).toFixed(3)));
+                                  list[idx] = rebuildWordTimings(
+                                    { ...cur, start: nextStart, end: nextEnd },
+                                    cur.text
+                                  );
+                                  return list;
+                                });
+                              }}
+                              className="h-8 px-1.5 rounded bg-[#0E1913] hover:bg-[#16271E] border border-white/10 font-mono text-[10px] text-zinc-300"
+                            >
+                              -0.1s
+                            </button>
+                            <button
+                              type="button"
+                              title="Shift this line 100ms later"
+                              onClick={() => {
+                                setEditedSegments((prev) => {
+                                  const list = prev ? [...prev] : baseSegments.map((s) => ({ ...s }));
+                                  const cur = list[idx];
+                                  const nextStart = Number((cur.start + 0.1).toFixed(3));
+                                  const nextEnd = Number((cur.end + 0.1).toFixed(3));
+                                  list[idx] = rebuildWordTimings(
+                                    { ...cur, start: nextStart, end: nextEnd },
+                                    cur.text
+                                  );
+                                  return list;
+                                });
+                              }}
+                              className="h-8 px-1.5 rounded bg-[#0E1913] hover:bg-[#16271E] border border-white/10 font-mono text-[10px] text-zinc-300"
+                            >
+                              +0.1s
+                            </button>
+                            <button
+                              type="button"
+                              title="Expand individual word timestamps & add/edit words"
+                              onClick={() =>
+                                setExpandedWordSegIds((prev) => ({
+                                  ...prev,
+                                  [seg.id]: !prev[seg.id],
+                                }))
+                              }
+                              className={`inline-flex items-center gap-1 h-8 px-2 rounded border font-mono text-[10px] transition-colors ${
+                                isWordsOpen
+                                  ? 'bg-[#059669]/25 border-[#10B981]/50 text-emerald-200'
+                                  : 'bg-[#0E1913] hover:bg-[#16271E] border-white/10 text-zinc-300'
+                              }`}
+                            >
+                              <span>{seg.words.length}w</span>
+                              {isWordsOpen ? (
+                                <ChevronUp className="w-3 h-3" />
+                              ) : (
+                                <ChevronDown className="w-3 h-3" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              title="Delete this caption line"
+                              onClick={() => {
+                                setEditedSegments((prev) => {
+                                  const list = prev ? [...prev] : baseSegments.map((s) => ({ ...s }));
+                                  return list.filter((_, i) => i !== idx);
+                                });
+                              }}
+                              className="h-8 w-7 flex items-center justify-center rounded bg-red-500/10 hover:bg-red-500/20 text-zinc-400 hover:text-red-300"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
+
+                        {/* Expandable Per-Word Timestamp & Manual Word Addition Drawer */}
+                        {isWordsOpen && (
+                          <div className="pt-2 mt-1 border-t border-[#D4AF37]/12 space-y-2">
+                            <div className="text-[10px] font-medium text-zinc-400 flex items-center justify-between">
+                              <span>Word-Level Timestamps (Seconds relative to clip start 0.00s)</span>
+                              <span>Edit word text or exact start/end seconds</span>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                              {seg.words.map((w, wIdx) => {
+                                const relWStart = Number(Math.max(0, w.start - sourceClip.startTime).toFixed(2));
+                                const relWEnd = Number(Math.max(relWStart + 0.04, w.end - sourceClip.startTime).toFixed(2));
+                                return (
+                                  <div
+                                    key={w.id || `${seg.id}_w_${wIdx}`}
+                                    className="flex items-center gap-1.5 p-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/15"
+                                  >
+                                    <input
+                                      type="text"
+                                      value={w.word}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setEditedSegments((prev) => {
+                                          const list = prev ? [...prev] : baseSegments.map((s) => ({ ...s }));
+                                          const targetSeg = { ...list[idx], words: [...list[idx].words] };
+                                          targetSeg.words[wIdx] = { ...targetSeg.words[wIdx], word: val };
+                                          targetSeg.text = targetSeg.words
+                                            .map((x) => x.word.trim())
+                                            .filter(Boolean)
+                                            .join(' ');
+                                          list[idx] = targetSeg;
+                                          return list;
+                                        });
+                                      }}
+                                      className="flex-1 min-w-0 h-7 px-2 rounded bg-[#0C1510] border border-[#D4AF37]/20 text-xs text-white"
+                                    />
+                                    <input
+                                      type="number"
+                                      step={0.02}
+                                      min={0}
+                                      value={relWStart}
+                                      onChange={(e) => {
+                                        const raw = Number(e.target.value);
+                                        if (Number.isNaN(raw)) return;
+                                        const absWStart = Number((sourceClip.startTime + Math.max(0, raw)).toFixed(3));
+                                        setEditedSegments((prev) => {
+                                          const list = prev ? [...prev] : baseSegments.map((s) => ({ ...s }));
+                                          const targetSeg = { ...list[idx], words: [...list[idx].words] };
+                                          const curW = targetSeg.words[wIdx];
+                                          targetSeg.words[wIdx] = {
+                                            ...curW,
+                                            start: absWStart,
+                                            end: Math.max(absWStart + 0.04, curW.end),
+                                          };
+                                          targetSeg.start = Math.min(targetSeg.start, absWStart);
+                                          list[idx] = targetSeg;
+                                          return list;
+                                        });
+                                      }}
+                                      title="Word start time (sec)"
+                                      className="w-15 h-7 px-1 rounded bg-[#0C1510] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] text-right tabular-nums"
+                                    />
+                                    <span className="text-zinc-500 font-mono text-[10px]">→</span>
+                                    <input
+                                      type="number"
+                                      step={0.02}
+                                      min={0.04}
+                                      value={relWEnd}
+                                      onChange={(e) => {
+                                        const raw = Number(e.target.value);
+                                        if (Number.isNaN(raw)) return;
+                                        const absWEnd = Number((sourceClip.startTime + Math.max(0.04, raw)).toFixed(3));
+                                        setEditedSegments((prev) => {
+                                          const list = prev ? [...prev] : baseSegments.map((s) => ({ ...s }));
+                                          const targetSeg = { ...list[idx], words: [...list[idx].words] };
+                                          const curW = targetSeg.words[wIdx];
+                                          targetSeg.words[wIdx] = {
+                                            ...curW,
+                                            end: Math.max(curW.start + 0.04, absWEnd),
+                                          };
+                                          targetSeg.end = Math.max(targetSeg.end, absWEnd);
+                                          list[idx] = targetSeg;
+                                          return list;
+                                        });
+                                      }}
+                                      title="Word end time (sec)"
+                                      className="w-15 h-7 px-1 rounded bg-[#0C1510] border border-[#D4AF37]/25 font-mono text-[11px] text-emerald-300 text-right tabular-nums"
+                                    />
+                                    <button
+                                      type="button"
+                                      title="Remove word"
+                                      onClick={() => {
+                                        setEditedSegments((prev) => {
+                                          const list = prev ? [...prev] : baseSegments.map((s) => ({ ...s }));
+                                          const targetSeg = {
+                                            ...list[idx],
+                                            words: list[idx].words.filter((_, i) => i !== wIdx),
+                                          };
+                                          targetSeg.text = targetSeg.words.map((x) => x.word).join(' ');
+                                          list[idx] = targetSeg;
+                                          return list;
+                                        });
+                                      }}
+                                      className="p-1 text-zinc-500 hover:text-red-400"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                            </div>
+
+                            {/* Manual "+ Add Word at Custom Timestamp" inside this segment */}
+                            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                              <input
+                                type="text"
+                                value={wordDraft.word}
+                                onChange={(e) =>
+                                  setNewWordDrafts((prev) => ({
+                                    ...prev,
+                                    [seg.id]: { ...wordDraft, word: e.target.value },
+                                  }))
+                                }
+                                placeholder="New word..."
+                                className="flex-1 min-w-[110px] h-7 px-2 rounded bg-[#070E0A] border border-[#10B981]/30 text-xs text-white"
+                              />
+                              <input
+                                type="number"
+                                step={0.02}
+                                min={0}
+                                value={wordDraft.start}
+                                onChange={(e) => {
+                                  const raw = Number(e.target.value);
+                                  setNewWordDrafts((prev) => ({
+                                    ...prev,
+                                    [seg.id]: {
+                                      ...wordDraft,
+                                      start: Number.isNaN(raw) ? relSegStart : Math.max(0, raw),
+                                    },
+                                  }));
+                                }}
+                                title="New word start (sec)"
+                                className="w-16 h-7 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] text-right tabular-nums"
+                              />
+                              <span className="text-zinc-500 font-mono text-[10px]">→</span>
+                              <input
+                                type="number"
+                                step={0.02}
+                                min={0.04}
+                                value={wordDraft.end}
+                                onChange={(e) => {
+                                  const raw = Number(e.target.value);
+                                  setNewWordDrafts((prev) => ({
+                                    ...prev,
+                                    [seg.id]: {
+                                      ...wordDraft,
+                                      end: Number.isNaN(raw) ? wordDraft.start + 0.35 : Math.max(0.04, raw),
+                                    },
+                                  }));
+                                }}
+                                title="New word end (sec)"
+                                className="w-16 h-7 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-emerald-300 text-right tabular-nums"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const cleanW = wordDraft.word.trim();
+                                  if (!cleanW) return;
+                                  const absStart = Number(
+                                    (sourceClip.startTime + Math.max(0, wordDraft.start)).toFixed(3)
+                                  );
+                                  const absEnd = Number(
+                                    (
+                                      sourceClip.startTime +
+                                      Math.max(wordDraft.start + 0.05, wordDraft.end)
+                                    ).toFixed(3)
+                                  );
+                                  setEditedSegments((prev) => {
+                                    const list = prev ? [...prev] : baseSegments.map((s) => ({ ...s }));
+                                    const targetSeg = { ...list[idx], words: [...list[idx].words] };
+                                    targetSeg.words.push({
+                                      id: `${seg.id}_mw_${Date.now()}`,
+                                      word: cleanW,
+                                      start: absStart,
+                                      end: absEnd,
+                                    });
+                                    targetSeg.words.sort((a, b) => a.start - b.start);
+                                    targetSeg.start = Math.min(targetSeg.start, absStart);
+                                    targetSeg.end = Math.max(targetSeg.end, absEnd);
+                                    targetSeg.text = targetSeg.words.map((x) => x.word).join(' ');
+                                    list[idx] = targetSeg;
+                                    return list;
+                                  });
+                                  const nextWStart = Number(Math.max(0, absEnd - sourceClip.startTime).toFixed(2));
+                                  setNewWordDrafts((prev) => ({
+                                    ...prev,
+                                    [seg.id]: {
+                                      word: '',
+                                      start: nextWStart,
+                                      end: Number((nextWStart + 0.35).toFixed(2)),
+                                    },
+                                  }));
+                                }}
+                                className="inline-flex items-center gap-1 h-7 px-2.5 rounded bg-[#059669] hover:bg-[#10B981] text-[11px] font-semibold text-white"
+                              >
+                                <Plus className="w-3 h-3" /> Add Word
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     );
                   })

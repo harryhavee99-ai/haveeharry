@@ -50,32 +50,29 @@ interface UploadPageProps {
   }) => Promise<{ project: ProjectRecord; clip: ClipRecord }>;
 }
 
-const VALID_EXTS = [
-  '.mp4',
-  '.mov',
-  '.mkv',
-  '.webm',
-  '.m4v',
-  '.avi',
-  '.flv',
-  '.ts',
-  '.3gp',
-  '.3g2',
-  '.wmv',
-  '.asf',
-  '.mpeg',
-  '.mpg',
-  '.mts',
-  '.m2ts',
-  '.ogv',
-  '.ogg',
-  '.vob',
-  '.f4v',
-  '.divx',
-  '.mxf',
-  '.rm',
-  '.rmvb',
-];
+const BLOCKED_NON_MEDIA_EXTENSIONS = new Set([
+  '.pdf',
+  '.doc',
+  '.docx',
+  '.xls',
+  '.xlsx',
+  '.ppt',
+  '.pptx',
+  '.txt',
+  '.csv',
+  '.zip',
+  '.rar',
+  '.7z',
+  '.tar',
+  '.gz',
+  '.exe',
+  '.dmg',
+  '.apk',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.svg',
+]);
 
 export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProject }: UploadPageProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -87,6 +84,7 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
   const [startingAnalysis, setStartingAnalysis] = useState(false);
   const [generatingSample, setGeneratingSample] = useState(false);
   const [previewError, setPreviewError] = useState(false);
+  const [skipLocalBlob, setSkipLocalBlob] = useState(false);
   const [localPreviewUrl, setLocalPreviewUrl] = useState<string | undefined>(undefined);
   const [repairingPreview, setRepairingPreview] = useState(false);
 
@@ -98,6 +96,7 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
   const [transcriptAspectRatio, setTranscriptAspectRatio] = useState<'9:16' | '16:9' | '1:1' | '4:5'>('9:16');
   const [transcriptPresetId, setTranscriptPresetId] = useState<string>('ocean-wave-flow');
   const [transcriptAnimation, setTranscriptAnimation] = useState<CaptionAnimation>('wave');
+  const [transcriptDurationSec, setTranscriptDurationSec] = useState<number>(30);
   const [creatingTranscriptStudio, setCreatingTranscriptStudio] = useState(false);
   const [downloadingDirectChroma, setDownloadingDirectChroma] = useState(false);
 
@@ -138,6 +137,7 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
 
   useEffect(() => {
     setPreviewError(false);
+    setSkipLocalBlob(false);
     setLocalPreviewUrl(undefined);
   }, [uploadedProject?.id, uploadedProject?.sourceUrl]);
 
@@ -181,9 +181,11 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
     uploadManager.clearError();
 
     const lower = file.name.toLowerCase();
-    const valid = VALID_EXTS.some((ext) => lower.endsWith(ext));
-    if (!valid) {
-      setLocalError('Unsupported file format. Please upload MP4, MOV, MKV, WebM, M4V, AVI, FLV, TS, 3GP, WMV, MPEG, MTS, VOB, or MXF video files.');
+    const dotIdx = lower.lastIndexOf('.');
+    const ext = dotIdx >= 0 ? lower.slice(dotIdx) : '';
+    const isVideoMime = Boolean(file.type && (file.type.startsWith('video/') || file.type === 'application/mp4'));
+    if (!isVideoMime && ext && BLOCKED_NON_MEDIA_EXTENSIONS.has(ext)) {
+      setLocalError(`Unsupported non-video file (${ext}). Please select a video file (MP4, MOV, MKV, WebM, AVI, TS, 3GP, WMV, or any video format).`);
       return;
     }
     if (file.size <= 0) {
@@ -286,6 +288,7 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
         aspectRatio: transcriptAspectRatio,
         captionPresetId: transcriptPresetId,
         animation: transcriptAnimation,
+        targetDurationSeconds: Math.max(4, Math.min(3600, Number(transcriptDurationSec) || 30)),
       };
       const res = onCreateTranscriptProject
         ? await onCreateTranscriptProject(payload)
@@ -371,7 +374,7 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".mp4,.mkv,.mov,.webm,.m4v,.avi,.flv,.ts,.3gp,.wmv,.mpeg,.mpg,.mts,.m2ts,.ogv,.vob,video/mp4,video/x-matroska,video/quicktime,video/webm,video/x-msvideo,video/*"
+                accept="video/*,.mp4,.mkv,.mov,.webm,.m4v,.avi,.flv,.ts,.3gp,.3g2,.wmv,.asf,.mpeg,.mpg,.mts,.m2ts,.ogv,.ogg,.vob,.f4v,.divx,.mxf,.rm,.rmvb"
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
@@ -499,7 +502,21 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
                             ? `Upload interrupted: ${uploadInfo.error}`
                             : `Streaming via ${uploadInfo.parallelStreams ?? 3} concurrent workers · Elapsed ${uploadInfo.elapsedSeconds ?? 0}s`}
                 </span>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="cursor-pointer inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#0E1913] hover:bg-[#14241B] border border-[#10B981]/35 text-xs font-medium text-emerald-200">
+                    <UploadCloud className="w-3.5 h-3.5 text-[#F5C451]" />
+                    Replace File
+                    <input
+                      type="file"
+                      accept="video/*,.mp4,.mkv,.mov,.webm,.m4v,.avi,.flv,.ts,.3gp,.3g2,.wmv,.asf,.mpeg,.mpg,.mts,.m2ts,.ogv,.ogg,.vob,.f4v,.divx,.mxf,.rm,.rmvb"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) validateAndStartUpload(file);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
                   {uploadInfo.state !== 'assembling' && uploadInfo.state !== 'verifying' && (
                     <button
                       onClick={() => void handlePauseResume()}
@@ -526,7 +543,7 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
               </div>
 
               <div className="pt-3 border-t border-[#D4AF37]/12 text-[11px] text-[#94A89C]">
-                Background upload is active — you can explore Dashboard, Clips, Editor, Captions, Motion &amp; Style, or any other section without stopping this upload.
+                Background upload is active (with automatic chunk retry &amp; adaptive chunk sizing) — you can explore Dashboard, Clips, Editor, Captions, or replace the file anytime.
               </div>
             </div>
           )}
@@ -590,14 +607,19 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
                     isVerticalView ? 'max-w-[330px] max-h-[520px]' : 'max-w-full max-h-[480px]'
                   } bg-black rounded-lg overflow-hidden border border-white/[0.12] shadow-xl`}
                 >
-                  {(localPreviewUrl || uploadedProject.sourceUrl) && !previewError ? (
+                  {((!skipLocalBlob && uploadState.localObjectUrl) || localPreviewUrl || uploadedProject.sourceUrl) && !previewError ? (
                     <video
-                      src={localPreviewUrl || uploadedProject.sourceUrl}
+                      src={(!skipLocalBlob && uploadState.localObjectUrl) || localPreviewUrl || uploadedProject.sourceUrl}
                       poster={uploadedProject.thumbnailUrl}
                       controls
                       playsInline
                       preload="metadata"
                       onError={() => {
+                        if (!skipLocalBlob && uploadState.localObjectUrl) {
+                          setSkipLocalBlob(true);
+                          void handleEnsureUploadH264Preview(true);
+                          return;
+                        }
                         setPreviewError(true);
                         void handleEnsureUploadH264Preview(true);
                       }}
@@ -848,24 +870,52 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
             </div>
           ) : (
             <>
-              {/* Target Clip Duration */}
+              {/* Target Clip Duration (Presets + Direct Manual Numeric Input) */}
               <div>
-                <label className="block text-xs font-medium text-zinc-300 mb-2">
-                  Target Clip Duration
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <label className="block text-xs font-medium text-zinc-300">
+                    Target Clip Duration (Seconds)
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="number"
+                      min={10}
+                      max={600}
+                      step={5}
+                      value={effectiveClipDuration}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        const clamped = Number.isNaN(raw) ? 30 : Math.max(10, Math.min(600, raw));
+                        setDurationPreset('custom');
+                        setCustomDurationSec(clamped);
+                        setConfig((c) => ({ ...c, targetClipDuration: clamped }));
+                      }}
+                      aria-label="Manual target clip duration in seconds"
+                      className="w-20 h-7 px-2 rounded-md bg-[#070E0A] border border-[#D4AF37]/35 font-mono text-xs text-[#F5C451] text-right tabular-nums focus:outline-none focus:border-[#10B981]"
+                    />
+                    <span className="font-mono text-[11px] text-zinc-400">sec</span>
+                  </div>
+                </div>
                 <div className="grid grid-cols-3 gap-2">
                   {[
-                    { val: '60', label: '1 min' },
-                    { val: '120', label: '2 min' },
-                    { val: '180', label: '3 min' },
-                    { val: '240', label: '4 min' },
-                    { val: '300', label: '5 min' },
-                    { val: 'custom', label: 'Custom' },
+                    { val: '60', label: '1 min (60s)' },
+                    { val: '120', label: '2 min (120s)' },
+                    { val: '180', label: '3 min (180s)' },
+                    { val: '240', label: '4 min (240s)' },
+                    { val: '300', label: '5 min (300s)' },
+                    { val: 'custom', label: 'Custom Sec' },
                   ].map((opt) => (
                     <button
                       key={opt.val}
                       type="button"
-                      onClick={() => setDurationPreset(opt.val)}
+                      onClick={() => {
+                        setDurationPreset(opt.val);
+                        if (opt.val !== 'custom') {
+                          const num = Number(opt.val);
+                          setCustomDurationSec(num);
+                          setConfig((c) => ({ ...c, targetClipDuration: num }));
+                        }
+                      }}
                       className={`h-9 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
                         durationPreset === opt.val
                           ? 'bg-[#059669] text-white border border-[#D4AF37]/40'
@@ -876,26 +926,32 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
                     </button>
                   ))}
                 </div>
-                {durationPreset === 'custom' && (
-                  <div className="mt-2.5 flex items-center gap-3">
-                    <input
-                      type="number"
-                      min={10}
-                      max={600}
-                      value={customDurationSec}
-                      onChange={(e) => setCustomDurationSec(Number(e.target.value) || 30)}
-                      className="w-28 h-9 px-3 rounded-lg bg-[#0C1510] border border-[#D4AF37]/20 font-mono text-xs text-white tabular-nums focus:outline-none focus:border-[#D4AF37]"
-                    />
-                    <span className="text-xs text-zinc-400">seconds per clip (10–600s)</span>
-                  </div>
-                )}
               </div>
 
-              {/* Number of Clips */}
+              {/* Number of Clips (Presets + Direct Manual Numeric Input) */}
               <div>
-                <label className="block text-xs font-medium text-zinc-300 mb-2">
-                  Number of Clips to Generate
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <label className="block text-xs font-medium text-zinc-300">
+                    Number of Clips to Generate (0 = Auto Max)
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="number"
+                      min={0}
+                      max={30}
+                      step={1}
+                      value={config.clipCount}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        const clamped = Number.isNaN(raw) ? 0 : Math.max(0, Math.min(30, Math.round(raw)));
+                        setConfig((c) => ({ ...c, clipCount: clamped }));
+                      }}
+                      aria-label="Manual number of clips to generate"
+                      className="w-20 h-7 px-2 rounded-md bg-[#070E0A] border border-[#D4AF37]/35 font-mono text-xs text-[#F5C451] text-right tabular-nums focus:outline-none focus:border-[#10B981]"
+                    />
+                    <span className="font-mono text-[11px] text-zinc-400">clips</span>
+                  </div>
+                </div>
                 <div className="grid grid-cols-3 gap-2">
                   {[
                     { val: 5, label: '5 clips' },
@@ -903,7 +959,7 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
                     { val: 15, label: '15 clips' },
                     { val: 20, label: '20 clips' },
                     { val: 30, label: '30 clips' },
-                    { val: 0, label: 'Maximum' },
+                    { val: 0, label: 'Auto (0)' },
                   ].map((opt) => (
                     <button
                       key={opt.val}
@@ -1253,6 +1309,27 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
                   <option value="1:1" className="bg-[#0C1510]">1:1 Square (1080×1080)</option>
                   <option value="4:5" className="bg-[#0C1510]">4:5 Portrait (1080×1350)</option>
                 </select>
+              </div>
+
+              <div className="sm:col-span-2 flex items-center justify-between gap-2 p-2.5 rounded-lg bg-[#0C1510] border border-[#D4AF37]/20">
+                <span className="text-xs text-zinc-300">
+                  Target Video Duration (for untimestamped plain text)
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="number"
+                    min={4}
+                    max={3600}
+                    step={1}
+                    value={transcriptDurationSec}
+                    onChange={(e) => {
+                      const raw = Number(e.target.value);
+                      setTranscriptDurationSec(Number.isNaN(raw) ? 30 : Math.max(4, Math.min(3600, raw)));
+                    }}
+                    className="w-20 h-7 px-2 rounded bg-[#070E0A] border border-[#D4AF37]/30 font-mono text-xs text-[#F5C451] text-right tabular-nums"
+                  />
+                  <span className="font-mono text-[11px] text-zinc-400">sec</span>
+                </div>
               </div>
             </div>
 

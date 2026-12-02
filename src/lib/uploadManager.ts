@@ -10,6 +10,7 @@ import {
 export interface BackgroundUploadState {
   file: File | null;
   fileName: string | null;
+  localObjectUrl: string | null;
   info: UploadProgressInfo | null;
   completedProject: ProjectRecord | null;
   error: string | null;
@@ -26,6 +27,7 @@ type ProjectCompletedHandler = (project: ProjectRecord) => void;
 let state: BackgroundUploadState = {
   file: null,
   fileName: null,
+  localObjectUrl: null,
   info: null,
   completedProject: null,
   error: null,
@@ -40,6 +42,16 @@ let activeController: ResumableUploadController | null = null;
 const listeners = new Set<Listener>();
 let onProjectCompleted: ProjectCompletedHandler | null = null;
 let globalHooksAttached = false;
+
+function revokeExistingObjectUrl() {
+  if (state.localObjectUrl && typeof URL !== 'undefined') {
+    try {
+      URL.revokeObjectURL(state.localObjectUrl);
+    } catch {
+      // ignore
+    }
+  }
+}
 
 function emitChange() {
   for (const listener of listeners) {
@@ -125,12 +137,21 @@ export const uploadManager = {
   startUpload(file: File, analysisConfig: Partial<AnalysisConfig>, autoAnalyzeOverride?: boolean) {
     ensureGlobalHooks();
 
-    // Never drop an in-flight upload accidentally
-    if (isActivelyUploading()) {
-      setState({
-        error: 'An upload is already running in the background. Wait for it to finish or cancel it first.',
-      });
-      return;
+    // Seamlessly abort and replace any active or stuck upload when the user picks a new video file
+    if (activeController) {
+      const prev = activeController;
+      activeController = null;
+      void prev.cancel();
+    }
+    revokeExistingObjectUrl();
+
+    let nextObjectUrl: string | null = null;
+    if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      try {
+        nextObjectUrl = URL.createObjectURL(file);
+      } catch {
+        nextObjectUrl = null;
+      }
     }
 
     const shouldAutoAnalyze = autoAnalyzeOverride ?? state.autoAnalyze;
@@ -153,6 +174,7 @@ export const uploadManager = {
     setState({
       file,
       fileName: file.name,
+      localObjectUrl: nextObjectUrl,
       completedProject: null,
       error: null,
       bannerDismissed: false,
@@ -228,9 +250,11 @@ export const uploadManager = {
     if (controller) {
       await controller.cancel();
     }
+    revokeExistingObjectUrl();
     setState({
       file: null,
       fileName: null,
+      localObjectUrl: null,
       info: null,
       completedProject: null,
       error: null,
@@ -252,11 +276,16 @@ export const uploadManager = {
   },
 
   resetForNewUpload() {
-    if (isActivelyUploading()) return;
-    activeController = null;
+    if (activeController) {
+      const prev = activeController;
+      activeController = null;
+      void prev.cancel();
+    }
+    revokeExistingObjectUrl();
     setState({
       file: null,
       fileName: null,
+      localObjectUrl: null,
       info: null,
       completedProject: null,
       error: null,

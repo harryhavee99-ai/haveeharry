@@ -192,6 +192,70 @@ export function EditorPage({
     });
   };
 
+  const updateSegmentBounds = (segId: string, nextAbsStart: number, nextAbsEnd: number) => {
+    commitChange((d) => {
+      const base =
+        d.customSegments && d.customSegments.length > 0
+          ? d.customSegments
+          : structuredClone(
+              project.transcript.filter((s) => s.end > d.startTime && s.start < d.endTime)
+            );
+      d.customSegments = base.map((seg) => {
+        if (seg.id !== segId) return seg;
+        const safeStart = Math.max(0, Number(nextAbsStart.toFixed(3)));
+        const safeEnd = Math.max(safeStart + 0.2, Number(nextAbsEnd.toFixed(3)));
+        const tokens = seg.text.trim().split(/\s+/).filter(Boolean);
+        const dur = Math.max(0.2, safeEnd - safeStart);
+        const step = tokens.length > 0 ? dur / tokens.length : dur;
+        return {
+          ...seg,
+          start: safeStart,
+          end: safeEnd,
+          words: tokens.map((word, idx) => ({
+            id: seg.words[idx]?.id ?? uuidv4(),
+            word,
+            start: Number((safeStart + idx * step).toFixed(3)),
+            end: Number((safeStart + (idx + 1) * step).toFixed(3)),
+          })),
+        };
+      });
+      return d;
+    });
+  };
+
+  const addCaptionSegmentAtPlayhead = () => {
+    commitChange((d) => {
+      const base =
+        d.customSegments && d.customSegments.length > 0
+          ? [...d.customSegments]
+          : structuredClone(
+              project.transcript.filter((s) => s.end > d.startTime && s.start < d.endTime)
+            );
+      const absStart = Number((d.startTime + Math.max(0, playhead)).toFixed(3));
+      const absEnd = Number(Math.min(d.endTime, absStart + 2.0).toFixed(3));
+      const text = 'New caption line';
+      const tokens = text.split(' ');
+      const dur = Math.max(0.2, absEnd - absStart);
+      const step = dur / tokens.length;
+      base.push({
+        id: uuidv4(),
+        chunkIndex: 0,
+        start: absStart,
+        end: Math.max(absStart + 0.3, absEnd),
+        speaker: 'Speaker 1',
+        text,
+        words: tokens.map((word, idx) => ({
+          id: uuidv4(),
+          word,
+          start: Number((absStart + idx * step).toFixed(3)),
+          end: Number((absStart + (idx + 1) * step).toFixed(3)),
+        })),
+      });
+      d.customSegments = base.sort((a, b) => a.start - b.start);
+      return d;
+    });
+  };
+
   const addTextOverlay = () => {
     const newOv: TextOverlayItem = {
       id: uuidv4(),
@@ -414,14 +478,32 @@ export function EditorPage({
                 })}
               </div>
 
-              {/* Trim Sliders */}
+              {/* Trim Sliders + Direct Manual Seconds Inputs */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                 <div>
-                  <div className="flex justify-between text-[11px] text-zinc-400 mb-1">
-                    <span>Trim Start (In)</span>
-                    <span className="font-mono tabular-nums text-zinc-200">
-                      {formatTimecode(draft.startTime, true)}
-                    </span>
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400 mb-1">
+                    <span>Trim Start (In · {formatTimecode(draft.startTime, true)})</span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        min={0}
+                        max={Math.max(0, Number((draft.endTime - 1).toFixed(2)))}
+                        step={0.1}
+                        value={Number(draft.startTime.toFixed(2))}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          if (Number.isNaN(raw)) return;
+                          const val = Math.max(0, Math.min(draft.endTime - 1, raw));
+                          commitChange((d) => {
+                            d.startTime = Number(val.toFixed(2));
+                            return d;
+                          });
+                        }}
+                        aria-label="Trim start in seconds"
+                        className="w-18 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] text-right tabular-nums"
+                      />
+                      <span className="font-mono text-[10px] text-zinc-500">s</span>
+                    </div>
                   </div>
                   <input
                     type="range"
@@ -440,11 +522,29 @@ export function EditorPage({
                   />
                 </div>
                 <div>
-                  <div className="flex justify-between text-[11px] text-zinc-400 mb-1">
-                    <span>Trim End (Out)</span>
-                    <span className="font-mono tabular-nums text-zinc-200">
-                      {formatTimecode(draft.endTime, true)}
-                    </span>
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400 mb-1">
+                    <span>Trim End (Out · {formatTimecode(draft.endTime, true)})</span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        min={Math.min(maxVideoDur, Number((draft.startTime + 1).toFixed(2)))}
+                        max={Number(maxVideoDur.toFixed(2))}
+                        step={0.1}
+                        value={Number(draft.endTime.toFixed(2))}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          if (Number.isNaN(raw)) return;
+                          const val = Math.max(draft.startTime + 1, Math.min(maxVideoDur, raw));
+                          commitChange((d) => {
+                            d.endTime = Number(val.toFixed(2));
+                            return d;
+                          });
+                        }}
+                        aria-label="Trim end in seconds"
+                        className="w-18 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-emerald-300 text-right tabular-nums"
+                      />
+                      <span className="font-mono text-[10px] text-zinc-500">s</span>
+                    </div>
                   </div>
                   <input
                     type="range"
@@ -558,11 +658,29 @@ export function EditorPage({
 
                 <div className="space-y-3 pt-1">
                   <div>
-                    <div className="flex justify-between text-xs text-zinc-400 mb-1">
+                    <div className="flex items-center justify-between text-xs text-zinc-400 mb-1">
                       <span>Horizontal Position (X)</span>
-                      <span className="font-mono tabular-nums text-zinc-200">
-                        {Math.round(draft.framing.manualX * 100)}%
-                      </span>
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          step={1}
+                          value={Math.round(draft.framing.manualX * 100)}
+                          onChange={(e) => {
+                            const raw = Number(e.target.value);
+                            if (Number.isNaN(raw)) return;
+                            const pct = Math.max(0, Math.min(100, raw));
+                            commitChange((d) => {
+                              d.framing.mode = 'manual';
+                              d.framing.manualX = Number((pct / 100).toFixed(2));
+                              return d;
+                            });
+                          }}
+                          className="w-15 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] text-right tabular-nums"
+                        />
+                        <span className="font-mono text-[11px] text-zinc-400">%</span>
+                      </div>
                     </div>
                     <input
                       type="range"
@@ -582,11 +700,29 @@ export function EditorPage({
                   </div>
 
                   <div>
-                    <div className="flex justify-between text-xs text-zinc-400 mb-1">
+                    <div className="flex items-center justify-between text-xs text-zinc-400 mb-1">
                       <span>Vertical Position (Y)</span>
-                      <span className="font-mono tabular-nums text-zinc-200">
-                        {Math.round(draft.framing.manualY * 100)}%
-                      </span>
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          step={1}
+                          value={Math.round(draft.framing.manualY * 100)}
+                          onChange={(e) => {
+                            const raw = Number(e.target.value);
+                            if (Number.isNaN(raw)) return;
+                            const pct = Math.max(0, Math.min(100, raw));
+                            commitChange((d) => {
+                              d.framing.mode = 'manual';
+                              d.framing.manualY = Number((pct / 100).toFixed(2));
+                              return d;
+                            });
+                          }}
+                          className="w-15 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] text-right tabular-nums"
+                        />
+                        <span className="font-mono text-[11px] text-zinc-400">%</span>
+                      </div>
                     </div>
                     <input
                       type="range"
@@ -606,11 +742,28 @@ export function EditorPage({
                   </div>
 
                   <div>
-                    <div className="flex justify-between text-xs text-zinc-400 mb-1">
+                    <div className="flex items-center justify-between text-xs text-zinc-400 mb-1">
                       <span>Framing Zoom</span>
-                      <span className="font-mono tabular-nums text-zinc-200">
-                        {draft.framing.zoom.toFixed(2)}×
-                      </span>
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          min={0.5}
+                          max={3.0}
+                          step={0.02}
+                          value={Number(draft.framing.zoom.toFixed(2))}
+                          onChange={(e) => {
+                            const raw = Number(e.target.value);
+                            if (Number.isNaN(raw)) return;
+                            const z = Math.max(0.5, Math.min(3.0, raw));
+                            commitChange((d) => {
+                              d.framing.zoom = Number(z.toFixed(2));
+                              return d;
+                            });
+                          }}
+                          className="w-16 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] text-right tabular-nums"
+                        />
+                        <span className="font-mono text-[11px] text-zinc-400">×</span>
+                      </div>
                     </div>
                     <input
                       type="range"
@@ -689,39 +842,87 @@ export function EditorPage({
                 </div>
 
                 <div className="pt-2 border-t border-[#D4AF37]/12">
-                  <div className="flex items-center justify-between mb-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                     <span className="text-xs font-semibold text-white">
-                      Edit Spoken Captions Manually
+                      Edit Spoken Captions &amp; Timestamps
                     </span>
-                    <button
-                      onClick={() => onNavigate('captions')}
-                      className="text-[11px] text-[#F5C451] hover:text-[#FEF3C7]"
-                    >
-                      Open full Caption Studio
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={addCaptionSegmentAtPlayhead}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#059669]/25 hover:bg-[#059669]/40 border border-[#10B981]/45 text-[11px] font-medium text-emerald-200"
+                      >
+                        <Plus className="w-3 h-3" /> Add Line
+                      </button>
+                      <button
+                        onClick={() => onNavigate('captions')}
+                        className="text-[11px] text-[#F5C451] hover:text-[#FEF3C7]"
+                      >
+                        Open Caption Studio
+                      </button>
+                    </div>
                   </div>
                   <div className="space-y-2.5">
                     {editableSegments.length === 0 ? (
                       <p className="text-xs text-zinc-500">
-                        No spoken transcript lines fall inside this trimmed range.
+                        No spoken transcript lines fall inside this trimmed range. Click &ldquo;Add Line&rdquo; to insert one manually.
                       </p>
                     ) : (
-                      editableSegments.map((seg) => (
-                        <div key={seg.id} className="space-y-1">
-                          <div className="flex items-center justify-between font-mono text-[10px] text-zinc-400 tabular-nums">
-                            <span>{seg.speaker}</span>
-                            <span>
-                              {formatTimecode(Math.max(0, seg.start - draft.startTime), true)}
-                            </span>
+                      editableSegments.map((seg) => {
+                        const relStart = Number(Math.max(0, seg.start - draft.startTime).toFixed(2));
+                        const relEnd = Number(Math.max(relStart + 0.2, seg.end - draft.startTime).toFixed(2));
+                        return (
+                          <div key={seg.id} className="p-2 rounded-lg bg-[#09120D] border border-[#D4AF37]/15 space-y-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-1.5 font-mono text-[10px] text-zinc-400 tabular-nums">
+                              <span>{seg.speaker}</span>
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="number"
+                                  step={0.05}
+                                  min={0}
+                                  value={relStart}
+                                  onChange={(e) => {
+                                    const raw = Number(e.target.value);
+                                    if (Number.isNaN(raw)) return;
+                                    updateSegmentBounds(
+                                      seg.id,
+                                      draft.startTime + Math.max(0, raw),
+                                      seg.end
+                                    );
+                                  }}
+                                  title="Start time (seconds relative to clip start)"
+                                  className="w-15 h-6 px-1 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] text-right tabular-nums"
+                                />
+                                <span>→</span>
+                                <input
+                                  type="number"
+                                  step={0.05}
+                                  min={0.1}
+                                  value={relEnd}
+                                  onChange={(e) => {
+                                    const raw = Number(e.target.value);
+                                    if (Number.isNaN(raw)) return;
+                                    updateSegmentBounds(
+                                      seg.id,
+                                      seg.start,
+                                      draft.startTime + Math.max(0.2, raw)
+                                    );
+                                  }}
+                                  title="End time (seconds relative to clip start)"
+                                  className="w-15 h-6 px-1 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-emerald-300 text-right tabular-nums"
+                                />
+                                <span>s</span>
+                              </div>
+                            </div>
+                            <textarea
+                              rows={2}
+                              value={seg.text}
+                              onChange={(e) => updateSegmentText(seg.id, e.target.value)}
+                              className="w-full p-2 rounded-lg bg-[#0C1510] border border-[#D4AF37]/18 text-xs text-zinc-100 focus:outline-none focus:border-[#D4AF37]"
+                            />
                           </div>
-                          <textarea
-                            rows={2}
-                            value={seg.text}
-                            onChange={(e) => updateSegmentText(seg.id, e.target.value)}
-                            className="w-full p-2 rounded-lg bg-[#0C1510] border border-[#D4AF37]/18 text-xs text-zinc-100 focus:outline-none focus:border-[#D4AF37]"
-                          />
-                        </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
                 </div>
@@ -791,11 +992,26 @@ export function EditorPage({
                     ] as const
                   ).map(([key, label, min, max, step]) => (
                     <div key={key}>
-                      <div className="flex justify-between text-xs text-zinc-400 mb-1">
+                      <div className="flex items-center justify-between text-xs text-zinc-400 mb-1">
                         <span>{label}</span>
-                        <span className="font-mono tabular-nums text-zinc-200">
-                          {Number(draft.colorGrading[key]).toFixed(2)}
-                        </span>
+                        <input
+                          type="number"
+                          min={min}
+                          max={max}
+                          step={step}
+                          value={Number(Number(draft.colorGrading[key]).toFixed(2))}
+                          onChange={(e) => {
+                            const raw = Number(e.target.value);
+                            if (Number.isNaN(raw)) return;
+                            const clamped = Math.max(min, Math.min(max, raw));
+                            commitChange((d) => {
+                              d.colorGrading[key] = Number(clamped.toFixed(2));
+                              return d;
+                            });
+                          }}
+                          aria-label={label}
+                          className="w-18 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] text-right tabular-nums"
+                        />
                       </div>
                       <input
                         type="range"
@@ -1036,11 +1252,28 @@ export function EditorPage({
             {activeTab === 'audio' && (
               <>
                 <div>
-                  <div className="flex justify-between text-xs text-zinc-400 mb-1">
+                  <div className="flex items-center justify-between text-xs text-zinc-400 mb-1">
                     <span>Original Spoken Audio Volume</span>
-                    <span className="font-mono tabular-nums text-zinc-200">
-                      {Math.round(draft.audioMix.originalVolume * 100)}%
-                    </span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        min={0}
+                        max={200}
+                        step={5}
+                        value={Math.round(draft.audioMix.originalVolume * 100)}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          if (Number.isNaN(raw)) return;
+                          const pct = Math.max(0, Math.min(200, raw));
+                          commitChange((d) => {
+                            d.audioMix.originalVolume = Number((pct / 100).toFixed(2));
+                            return d;
+                          });
+                        }}
+                        className="w-16 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] text-right tabular-nums"
+                      />
+                      <span className="font-mono text-[11px] text-zinc-400">%</span>
+                    </div>
                   </div>
                   <input
                     type="range"
@@ -1124,11 +1357,28 @@ export function EditorPage({
                 {draft.audioMix.musicTrackId && (
                   <div className="space-y-3 pt-2 border-t border-[#D4AF37]/12">
                     <div>
-                      <div className="flex justify-between text-xs text-zinc-400 mb-1">
+                      <div className="flex items-center justify-between text-xs text-zinc-400 mb-1">
                         <span>Background Music Volume</span>
-                        <span className="font-mono tabular-nums text-zinc-200">
-                          {Math.round(draft.audioMix.musicVolume * 100)}%
-                        </span>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min={0}
+                            max={100}
+                            step={2}
+                            value={Math.round(draft.audioMix.musicVolume * 100)}
+                            onChange={(e) => {
+                              const raw = Number(e.target.value);
+                              if (Number.isNaN(raw)) return;
+                              const pct = Math.max(0, Math.min(100, raw));
+                              commitChange((d) => {
+                                d.audioMix.musicVolume = Number((pct / 100).toFixed(2));
+                                return d;
+                              });
+                            }}
+                            className="w-16 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] text-right tabular-nums"
+                          />
+                          <span className="font-mono text-[11px] text-zinc-400">%</span>
+                        </div>
                       </div>
                       <input
                         type="range"

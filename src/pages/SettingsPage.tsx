@@ -100,29 +100,68 @@ export function SettingsPage({
           </div>
 
           <div>
-            <label className="block text-xs text-zinc-400 mb-1">Default Clip Duration</label>
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-xs text-zinc-400">Default Clip Duration (sec)</label>
+              <input
+                type="number"
+                min={10}
+                max={600}
+                step={5}
+                value={draft.defaultClipDuration}
+                onChange={(e) => {
+                  const raw = Number(e.target.value);
+                  const clamped = Number.isNaN(raw) ? 60 : Math.max(10, Math.min(600, raw));
+                  setDraft((d) => ({ ...d, defaultClipDuration: clamped }));
+                }}
+                aria-label="Manual default clip duration in seconds"
+                className="w-18 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] text-right tabular-nums"
+              />
+            </div>
             <select
-              value={draft.defaultClipDuration}
-              onChange={(e) =>
-                setDraft((d) => ({ ...d, defaultClipDuration: Number(e.target.value) }))
-              }
+              value={[60, 120, 180, 240, 300].includes(draft.defaultClipDuration) ? draft.defaultClipDuration : 'custom'}
+              onChange={(e) => {
+                if (e.target.value !== 'custom') {
+                  setDraft((d) => ({ ...d, defaultClipDuration: Number(e.target.value) }));
+                }
+              }}
               className="w-full h-9 px-2.5 rounded-lg bg-[#0C1510] border border-[#D4AF37]/18 text-xs text-white"
             >
-              <option value={60} className="bg-[#0C1510]">1 minute</option>
-              <option value={120} className="bg-[#0C1510]">2 minutes</option>
-              <option value={180} className="bg-[#0C1510]">3 minutes</option>
-              <option value={240} className="bg-[#0C1510]">4 minutes</option>
-              <option value={300} className="bg-[#0C1510]">5 minutes</option>
+              <option value={60} className="bg-[#0C1510]">1 minute (60s)</option>
+              <option value={120} className="bg-[#0C1510]">2 minutes (120s)</option>
+              <option value={180} className="bg-[#0C1510]">3 minutes (180s)</option>
+              <option value={240} className="bg-[#0C1510]">4 minutes (240s)</option>
+              <option value={300} className="bg-[#0C1510]">5 minutes (300s)</option>
+              {![60, 120, 180, 240, 300].includes(draft.defaultClipDuration) && (
+                <option value="custom" className="bg-[#0C1510]">Custom ({draft.defaultClipDuration}s)</option>
+              )}
             </select>
           </div>
 
           <div>
-            <label className="block text-xs text-zinc-400 mb-1">Default Clip Count</label>
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-xs text-zinc-400">Default Clip Count (0=Max)</label>
+              <input
+                type="number"
+                min={0}
+                max={30}
+                step={1}
+                value={draft.defaultClipCount}
+                onChange={(e) => {
+                  const raw = Number(e.target.value);
+                  const clamped = Number.isNaN(raw) ? 0 : Math.max(0, Math.min(30, Math.round(raw)));
+                  setDraft((d) => ({ ...d, defaultClipCount: clamped }));
+                }}
+                aria-label="Manual default clip count"
+                className="w-16 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] text-right tabular-nums"
+              />
+            </div>
             <select
-              value={draft.defaultClipCount}
-              onChange={(e) =>
-                setDraft((d) => ({ ...d, defaultClipCount: Number(e.target.value) }))
-              }
+              value={[5, 10, 15, 20, 30, 0].includes(draft.defaultClipCount) ? draft.defaultClipCount : 'custom'}
+              onChange={(e) => {
+                if (e.target.value !== 'custom') {
+                  setDraft((d) => ({ ...d, defaultClipCount: Number(e.target.value) }));
+                }
+              }}
               className="w-full h-9 px-2.5 rounded-lg bg-[#0C1510] border border-[#D4AF37]/18 text-xs text-white"
             >
               <option value={5} className="bg-[#0C1510]">5 clips</option>
@@ -130,7 +169,10 @@ export function SettingsPage({
               <option value={15} className="bg-[#0C1510]">15 clips</option>
               <option value={20} className="bg-[#0C1510]">20 clips</option>
               <option value={30} className="bg-[#0C1510]">30 clips</option>
-              <option value={0} className="bg-[#0C1510]">Maximum possible</option>
+              <option value={0} className="bg-[#0C1510]">Maximum possible (0)</option>
+              {![5, 10, 15, 20, 30, 0].includes(draft.defaultClipCount) && (
+                <option value="custom" className="bg-[#0C1510]">Custom ({draft.defaultClipCount} clips)</option>
+              )}
             </select>
           </div>
 
@@ -317,9 +359,28 @@ export function SettingsPage({
                 key={key}
                 className="p-3 rounded-lg bg-[#0C1510] border border-[#D4AF37]/15 space-y-1.5"
               >
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-zinc-300">{label}</span>
-                  <span className="font-mono font-semibold text-[#F5C451] tabular-nums">{val}</span>
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="text-zinc-300 truncate">{label}</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={50}
+                    step={1}
+                    value={val}
+                    onChange={(e) => {
+                      const raw = Number(e.target.value);
+                      const clamped = Number.isNaN(raw) ? 0 : Math.max(0, Math.min(50, Math.round(raw)));
+                      setDraft((d) => ({
+                        ...d,
+                        hookScoringWeights: {
+                          ...(d.hookScoringWeights ?? DEFAULT_HOOK_SCORING_WEIGHTS),
+                          [key]: clamped,
+                        },
+                      }));
+                    }}
+                    aria-label={`${label} weight`}
+                    className="w-14 h-6 px-1.5 rounded bg-[#070E0A] border border-[#D4AF37]/25 font-mono text-xs font-semibold text-[#F5C451] text-right tabular-nums"
+                  />
                 </div>
                 <input
                   type="range"
