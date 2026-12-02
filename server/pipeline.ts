@@ -394,49 +394,229 @@ async function detectSilences(
 }
 
 /**
+ * Computes active acoustic speech islands (complement of detected silence intervals) within [windowStart, windowEnd].
+ */
+export function computeSpeechIslandsFromSilences(
+  silences: Array<{ start: number; end: number }>,
+  windowStart: number,
+  windowEnd: number
+): Array<{ start: number; end: number }> {
+  const safeStart = Math.max(0, windowStart);
+  const safeEnd = Math.max(safeStart + 0.25, windowEnd);
+  const relevantSilences = [...(silences || [])]
+    .filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start + 0.08)
+    .map((s) => ({
+      start: Math.max(safeStart, s.start),
+      end: Math.min(safeEnd, s.end),
+    }))
+    .filter((s) => s.end > s.start + 0.07)
+    .sort((a, b) => a.start - b.start);
+
+  const islands: Array<{ start: number; end: number }> = [];
+  let cursor = safeStart;
+  for (const sil of relevantSilences) {
+    if (sil.start - cursor >= 0.09) {
+      islands.push({
+        start: Number(cursor.toFixed(3)),
+        end: Number(sil.start.toFixed(3)),
+      });
+    }
+    cursor = Math.max(cursor, sil.end);
+  }
+  if (safeEnd - cursor >= 0.09) {
+    islands.push({
+      start: Number(cursor.toFixed(3)),
+      end: Number(safeEnd.toFixed(3)),
+    });
+  }
+  return islands.length > 0 ? islands : [{ start: Number(safeStart.toFixed(3)), end: Number(safeEnd.toFixed(3)) }];
+}
+
+function estimateSegmentVocalWeight(text: string): number {
+  const clean = (text || '').trim();
+  if (!clean) return 1;
+  const words = clean.split(/\s+/).filter(Boolean);
+  const charCount = clean.replace(/\s+/g, '').length;
+  const pauseCount = (clean.match(/[,.;:!?؟۔—–\-]/g) || []).length;
+  return Math.max(0.8, words.length * 0.9 + charCount * 0.14 + pauseCount * 0.35);
+}
+
+/**
  * Aligns transcribed segments & word-level timestamps directly against the acoustic speech waveform
- * (non-silent voiceover activity islands detected by FFmpeg) so captions lock onto exact vocal onsets
- * and never start early during leading silence or linger lazily across trailing breath pauses.
+ * (non-silent voiceover activity islands detected by FFmpeg) so captions lock onto exact vocal onsets,
+ * automatically correcting compressed/stretched/drifted timestamps and preventing captions from starting
+ * during leading silence or lingering lazily across trailing breath pauses.
  */
 export function alignTranscriptWithVoiceActivity(
   segments: TranscriptSegment[],
   silences: Array<{ start: number; end: number }>,
-  totalDuration?: number
+  totalDuration?: number,
+  options?: { windowStart?: number; forceElasticCalibration?: boolean }
 ): TranscriptSegment[] {
   if (!segments || segments.length === 0) return [];
   const preSplit = splitLongSegmentsIntoShortPhrases(segments, 5);
-  const sortedSegs = [...preSplit].sort((a, b) => a.start - b.start);
+  let sortedSegs = [...preSplit].sort((a, b) => a.start - b.start);
   const sortedSilences = [...(silences || [])]
     .filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start + 0.08)
     .sort((a, b) => a.start - b.start);
-  const maxDur = totalDuration && totalDuration > 0 ? totalDuration : 999999;
 
-  let prevEnd = 0;
+  const rawMinStart = sortedSegs[0].start;
+  const rawMaxEnd = sortedSegs[sortedSegs.length - 1].end;
+  const winStart =
+    options?.windowStart !== undefined
+      ? Math.max(0, options.windowStart)
+      : Math.max(0, Math.min(rawMinStart, sortedSilences[0]?.start ?? rawMinStart));
+  const maxDur =
+    totalDuration && totalDuration > winStart + 0.3
+      ? totalDuration
+      : Math.max(rawMaxEnd, sortedSilences[sortedSilences.length - 1]?.end ?? rawMaxEnd + 1);
+
+  const speechIslands = computeSpeechIslandsFromSilences(sortedSilences, winStart, maxDur);
+  const firstVocalOnset = speechIslands[0]?.start ?? winStart;
+  const lastVocalOffset = speechIslands[speechIslands.length - 1]?.end ?? maxDur;
+  const vocalSpan = Math.max(0.4, lastVocalOffset - firstVocalOnset);
+  const transcriptSpan = Math.max(0.4, rawMaxEnd - rawMinStart);
+
+  // Measure how much of the raw transcript currently sits inside detected silent gaps
+  let silentOverlapSec = 0;
+  let totalSegSec = 0;
+  for (const s of sortedSegs) {
+    const dur = Math.max(0.05, s.end - s.start);
+    totalSegSec += dur;
+    for (const sil of sortedSilences) {
+      if (sil.end <= s.start || sil.start >= s.end) continue;
+      const ov = Math.min(s.end, sil.end) - Math.max(s.start, sil.start);
+      if (ov > 0) silentOverlapSec += ov;
+    }
+  }
+  const silentOverlapRatio = totalSegSec > 0 ? silentOverlapSec / totalSegSec : 0;
+
+  const startsInLeadingSilence = firstVocalOnset - rawMinStart > 0.16;
+  const endsDrifted = Math.abs(lastVocalOffset - rawMaxEnd) > 0.38;
+  const isCompressedOrStretched =
+    Math.abs(transcriptSpan - vocalSpan) / Math.max(1, vocalSpan) > 0.12;
+
+  // PASS 2: Elastic Vocal-Island Calibration when timestamps are compressed, stretched, drifted, or sitting in silence
+  if (
+    speechIslands.length > 0 &&
+    (options?.forceElasticCalibration ||
+      startsInLeadingSilence ||
+      endsDrifted ||
+      isCompressedOrStretched ||
+      silentOverlapRatio > 0.22)
+  ) {
+    const totalVocalTime = speechIslands.reduce((acc, isl) => acc + Math.max(0.08, isl.end - isl.start), 0);
+    const weights = sortedSegs.map((s) => estimateSegmentVocalWeight(s.text));
+    const totalWeight = weights.reduce((a, b) => a + b, 0);
+
+    // Map cumulative vocal weight -> exact acoustic timestamp inside active speechIslands
+    const vocalTimeToTimestamp = (targetVocalSec: number): number => {
+      const clamped = Math.max(0, Math.min(totalVocalTime, targetVocalSec));
+      let acc = 0;
+      for (const isl of speechIslands) {
+        const islDur = Math.max(0.08, isl.end - isl.start);
+        if (acc + islDur >= clamped - 1e-4) {
+          const offsetInIsl = Math.max(0, Math.min(islDur, clamped - acc));
+          return Number((isl.start + offsetInIsl).toFixed(3));
+        }
+        acc += islDur;
+      }
+      return Number(lastVocalOffset.toFixed(3));
+    };
+
+    let cumulativeWeight = 0;
+    sortedSegs = sortedSegs.map((seg, i) => {
+      const startVocalSec = (cumulativeWeight / totalWeight) * totalVocalTime;
+      cumulativeWeight += weights[i];
+      const endVocalSec = (cumulativeWeight / totalWeight) * totalVocalTime;
+
+      let mappedStart = vocalTimeToTimestamp(startVocalSec);
+      let mappedEnd = vocalTimeToTimestamp(endVocalSec);
+
+      // Snap mappedStart forward if it landed at the very tail (<0.12s left) of a previous speech island
+      for (let k = 0; k < speechIslands.length - 1; k++) {
+        const isl = speechIslands[k];
+        if (mappedStart >= isl.start && mappedStart <= isl.end && isl.end - mappedStart < 0.14) {
+          mappedStart = speechIslands[k + 1].start;
+          break;
+        }
+      }
+      // Snap mappedEnd backward if it spilled only slightly (<0.14s) into the next speech island across a silence gap
+      for (let k = 1; k < speechIslands.length; k++) {
+        const isl = speechIslands[k];
+        if (
+          mappedEnd > isl.start &&
+          mappedEnd <= isl.end &&
+          mappedStart < speechIslands[k - 1].end &&
+          mappedEnd - isl.start < 0.14
+        ) {
+          mappedEnd = speechIslands[k - 1].end;
+          break;
+        }
+      }
+
+      if (mappedEnd < mappedStart + 0.22) {
+        mappedEnd = Math.min(maxDur, mappedStart + 0.28);
+      }
+
+      // Blend 85% acoustic vocal-island mapping + 15% linearly-warped original timestamp for smooth cadence
+      const linearStart =
+        firstVocalOnset + ((seg.start - rawMinStart) / transcriptSpan) * vocalSpan;
+      const linearEnd =
+        firstVocalOnset + ((seg.end - rawMinStart) / transcriptSpan) * vocalSpan;
+
+      const finalStart = options?.forceElasticCalibration
+        ? mappedStart
+        : Number((mappedStart * 0.85 + linearStart * 0.15).toFixed(3));
+      const finalEnd = options?.forceElasticCalibration
+        ? mappedEnd
+        : Number((mappedEnd * 0.85 + linearEnd * 0.15).toFixed(3));
+
+      return {
+        ...seg,
+        start: Math.max(winStart, finalStart),
+        end: Math.min(maxDur, Math.max(finalStart + 0.22, finalEnd)),
+      };
+    });
+  }
+
+  // PASS 3: Exact Speech-Onset & Word Boundary Locking
+  let prevEnd = winStart;
   return sortedSegs.map((seg, idx) => {
-    let start = Math.max(prevEnd, Math.max(0, seg.start));
+    let start = Math.max(prevEnd, Math.max(winStart, seg.start));
     const nextSegStart = idx < sortedSegs.length - 1 ? sortedSegs[idx + 1].start : maxDur;
     let end = Math.min(maxDur, Math.max(start + 0.2, seg.end));
     if (end > nextSegStart && nextSegStart > start + 0.18) {
       end = nextSegStart;
     }
 
-    // 1. Trim leading silence if segment starts inside a silent gap before the voiceover actually speaks
+    // 1. If start falls inside ANY silent gap, snap start directly to the end of that silence (exact vocal onset)
     for (const sil of sortedSilences) {
-      if (sil.start <= start + 0.08 && sil.end > start && sil.end < end - 0.2) {
-        start = Number(sil.end.toFixed(3));
+      if (sil.start <= start + 0.09 && sil.end > start) {
+        if (sil.end < end - 0.16) {
+          start = Number(Math.max(winStart, sil.end - 0.015).toFixed(3));
+        } else if (sil.end < nextSegStart - 0.18) {
+          const dur = Math.max(0.25, end - start);
+          start = Number(Math.max(winStart, sil.end - 0.015).toFixed(3));
+          end = Number(Math.min(nextSegStart, start + dur).toFixed(3));
+        }
       }
     }
 
     // 2. Trim trailing silence if segment extends into dead air after the speaker finished the phrase
     for (const sil of sortedSilences) {
-      if (sil.start > start + 0.2 && sil.start < end && sil.end >= end - 0.08) {
+      if (sil.start > start + 0.18 && sil.start < end && sil.end >= end - 0.09) {
         end = Number(sil.start.toFixed(3));
       }
     }
 
+    if (end < start + 0.18) {
+      end = Math.min(maxDur, Number((start + 0.22).toFixed(3)));
+    }
+
     // 3. Distribute words across active vocal sub-islands if there are internal breath pauses inside [start, end]
     const internalSilences = sortedSilences.filter(
-      (sil) => sil.start > start + 0.14 && sil.end < end - 0.14 && sil.end - sil.start >= 0.14
+      (sil) => sil.start > start + 0.11 && sil.end < end - 0.11 && sil.end - sil.start >= 0.11
     );
 
     const cleanText = smartFormatCaptionText(seg.text);
@@ -447,22 +627,20 @@ export function alignTranscriptWithVoiceActivity(
     let words = buildWordTimings(cleanText, start, end);
 
     if (internalSilences.length > 0 && tokens.length >= 2) {
-      // Build active voiceover islands inside [start, end]
       const islands: Array<{ start: number; end: number }> = [];
       let cursor = start;
       for (const sil of internalSilences) {
-        if (sil.start - cursor >= 0.14) {
+        if (sil.start - cursor >= 0.11) {
           islands.push({ start: cursor, end: sil.start });
         }
         cursor = Math.max(cursor, sil.end);
       }
-      if (end - cursor >= 0.14) {
+      if (end - cursor >= 0.11) {
         islands.push({ start: cursor, end });
       }
 
       const totalVocalDur = islands.reduce((acc, isl) => acc + (isl.end - isl.start), 0);
-      if (islands.length >= 2 && totalVocalDur >= 0.25) {
-        // Assign tokens to islands proportionally to each island's spoken duration & punctuation splits
+      if (islands.length >= 2 && totalVocalDur >= 0.22) {
         const alignedWords = [];
         let tokenCursor = 0;
         for (let k = 0; k < islands.length; k++) {
@@ -474,11 +652,20 @@ export function alignTranscriptWithVoiceActivity(
             countForIsland = remainingTokens;
           } else {
             const shareRatio = (isl.end - isl.start) / totalVocalDur;
-            countForIsland = Math.max(1, Math.min(remainingTokens - (islands.length - 1 - k), Math.round(tokens.length * shareRatio)));
-            // Prefer splitting right at a comma/period token near countForIsland
+            countForIsland = Math.max(
+              1,
+              Math.min(
+                remainingTokens - (islands.length - 1 - k),
+                Math.round(tokens.length * shareRatio)
+              )
+            );
             for (let offset = 0; offset <= 1; offset++) {
               const cand = countForIsland + offset;
-              if (cand >= 1 && cand < remainingTokens && /[,.;:!?—–\-]$/.test(tokens[tokenCursor + cand - 1])) {
+              if (
+                cand >= 1 &&
+                cand < remainingTokens &&
+                /[,.;:!?؟۔—–\-]$/.test(tokens[tokenCursor + cand - 1])
+              ) {
                 countForIsland = cand;
                 break;
               }
@@ -505,31 +692,290 @@ export function alignTranscriptWithVoiceActivity(
   });
 }
 
+export interface ClipAudioWaveformPayload {
+  clipId: string;
+  clipStart: number;
+  clipEnd: number;
+  duration: number;
+  peaks: number[]; // Normalized 0..100 vocal energy bars across [0, duration]
+  speechIslands: Array<{ start: number; end: number }>; // Clip-relative [start, end] speech windows
+}
+
 /**
- * Runs on-demand acoustic voiceover re-synchronization for a project (and optional specific clip's customSegments).
+ * Extracts a high-resolution (50ms-100ms step) normalized vocal waveform envelope + speech islands
+ * for a specific clip so the Live Audio Waveform & Caption Sync Bar can display exact voice peaks.
+ */
+export async function extractClipAudioWaveform(
+  projectId: string,
+  clipId: string,
+  barsCount = 160
+): Promise<ClipAudioWaveformPayload> {
+  const project = store.getProject(projectId);
+  if (!project) {
+    throw new Error('Project not found.');
+  }
+  const clip = project.clips.find((c) => c.id === clipId) ?? project.clips[0];
+  if (!clip) {
+    throw new Error('Clip not found.');
+  }
+  const clipStart = Math.max(0, clip.startTime);
+  const clipEnd = Math.max(clipStart + 0.5, clip.endTime);
+  const duration = Number((clipEnd - clipStart).toFixed(3));
+  const safeBars = Math.max(48, Math.min(320, barsCount));
+
+  const clipDir = path.join(store.getProjectDir(project.id), 'clips', clip.id);
+  fs.mkdirSync(clipDir, { recursive: true });
+  const cachePath = path.join(clipDir, `waveform_${safeBars}_${clipStart.toFixed(2)}_${clipEnd.toFixed(2)}.json`);
+
+  if (fs.existsSync(cachePath)) {
+    try {
+      const cached = JSON.parse(fs.readFileSync(cachePath, 'utf-8')) as ClipAudioWaveformPayload;
+      if (Array.isArray(cached.peaks) && cached.peaks.length > 0) {
+        return cached;
+      }
+    } catch {
+      // recompute
+    }
+  }
+
+  // If video has no audio file on disk (e.g. standalone transcript project), synthesize speech peaks from caption word timings
+  if (!project.sourcePath || !fs.existsSync(project.sourcePath) || project.metadata?.audioCodec === 'none') {
+    const segs =
+      clip.customSegments && clip.customSegments.length > 0
+        ? clip.customSegments
+        : project.transcript.filter((s) => s.end > clipStart && s.start < clipEnd);
+    const peaks = Array.from({ length: safeBars }, (_, idx) => {
+      const t = clipStart + ((idx + 0.5) / safeBars) * duration;
+      for (const s of segs) {
+        if (t >= s.start && t <= s.end) {
+          const wHit = s.words.find((w) => t >= w.start && t <= w.end);
+          if (wHit) {
+            const wMid = (wHit.start + wHit.end) / 2;
+            const wHalf = Math.max(0.04, (wHit.end - wHit.start) / 2);
+            const bell = 1 - Math.min(1, Math.abs(t - wMid) / wHalf) * 0.45;
+            return Math.round(62 * bell + ((idx * 17) % 24));
+          }
+          return 38;
+        }
+      }
+      return 8;
+    });
+    const speechIslands = segs.map((s) => ({
+      start: Number(Math.max(0, s.start - clipStart).toFixed(3)),
+      end: Number(Math.min(duration, s.end - clipStart).toFixed(3)),
+    }));
+    return { clipId: clip.id, clipStart, clipEnd, duration, peaks, speechIslands };
+  }
+
+  const windowSec = Math.max(0.03, duration / safeBars);
+  const samplesPerBar = Math.max(480, Math.round(16000 * windowSec));
+
+  const rmsSamples = await new Promise<Array<{ time: number; rmsDb: number }>>((resolve) => {
+    const proc = spawn('ffmpeg', [
+      '-hide_banner',
+      '-loglevel',
+      'info',
+      '-ss',
+      clipStart.toFixed(3),
+      '-t',
+      duration.toFixed(3),
+      '-vn',
+      '-i',
+      project.sourcePath!,
+      '-ac',
+      '1',
+      '-ar',
+      '16000',
+      '-af',
+      `highpass=f=85,lowpass=f=7600,asetnsamples=n=${samplesPerBar},astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-`,
+      '-f',
+      'null',
+      '-',
+    ]);
+
+    const vals: Array<{ time: number; rmsDb: number }> = [];
+    let currentPts = 0;
+    let remainder = '';
+
+    const timer = setTimeout(() => {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      resolve(vals);
+    }, 9000);
+
+    const parseData = (d: Buffer) => {
+      const text = remainder + d.toString();
+      const lines = text.split('\n');
+      remainder = lines.pop() ?? '';
+      for (const line of lines) {
+        const ptsMatch = line.match(/pts_time:([0-9.]+)/);
+        if (ptsMatch) currentPts = Number(ptsMatch[1]);
+        const rmsMatch = line.match(/RMS_level=([-0-9.inf]+)/i);
+        if (rmsMatch) {
+          const v = Number(rmsMatch[1]);
+          const safeDb = Number.isFinite(v) ? Math.max(-68, Math.min(0, v)) : -66;
+          vals.push({ time: currentPts, rmsDb: safeDb });
+        }
+      }
+    };
+
+    proc.stdout.on('data', parseData);
+    proc.stderr.on('data', () => {});
+    proc.on('close', () => {
+      clearTimeout(timer);
+      resolve(vals);
+    });
+    proc.on('error', () => {
+      clearTimeout(timer);
+      resolve(vals);
+    });
+  });
+
+  const validDbs = rmsSamples.map((s) => s.rmsDb).filter((v) => v > -62);
+  const minDb = validDbs.length ? Math.min(...validDbs, -46) : -52;
+  const maxDb = validDbs.length ? Math.max(...validDbs, -14) : -12;
+  const span = Math.max(8, maxDb - minDb);
+
+  const peaks: number[] = Array.from({ length: safeBars }, (_, idx) => {
+    if (rmsSamples.length === 0) return 24;
+    const sampleIdx = Math.min(
+      rmsSamples.length - 1,
+      Math.floor((idx / safeBars) * rmsSamples.length)
+    );
+    const db = rmsSamples[sampleIdx].rmsDb;
+    if (db <= -60) return 6;
+    const norm = Math.round(((db - minDb) / span) * 94) + 6;
+    return Math.max(6, Math.min(100, norm));
+  });
+
+  // Compute clip-relative speech islands from project.silences (or derive from peaks >= 26)
+  const absIslands = computeSpeechIslandsFromSilences(
+    project.silences || [],
+    clipStart,
+    clipEnd
+  );
+  const speechIslands = absIslands.map((isl) => ({
+    start: Number(Math.max(0, isl.start - clipStart).toFixed(3)),
+    end: Number(Math.min(duration, isl.end - clipStart).toFixed(3)),
+  }));
+
+  const payload: ClipAudioWaveformPayload = {
+    clipId: clip.id,
+    clipStart,
+    clipEnd,
+    duration,
+    peaks,
+    speechIslands,
+  };
+
+  try {
+    fs.writeFileSync(cachePath, JSON.stringify(payload));
+  } catch {
+    // ignore cache write failure
+  }
+  return payload;
+}
+
+/**
+ * Runs on-demand acoustic voiceover re-synchronization for a project (and optional specific clip's customSegments),
+ * with optional forceElasticCalibration to fix compressed, stretched, or drifted caption timestamps.
  */
 export async function resyncProjectCaptionsWithAudio(
   projectId: string,
-  clipId?: string
+  clipId?: string,
+  options?: { forceElasticCalibration?: boolean }
 ): Promise<{ project: ProjectRecord; alignedSegments: number }> {
   const project = store.getProject(projectId);
   if (!project || !project.sourcePath || !fs.existsSync(project.sourcePath)) {
     throw new Error('Project or source video file not found.');
   }
-  const fineSilences = await detectSilences(project.sourcePath, -29, 0.16);
-  project.silences = fineSilences;
+
+  // If syncing a specific clip, detect ultra-fine silences (-28 dB, 0.10s) directly on the clip window for fast, exact alignment
+  const targetClip = clipId ? project.clips.find((c) => c.id === clipId) : undefined;
+  let fineSilences = project.silences || [];
+
+  if (targetClip && !targetClip.isFullVideoCaption && targetClip.endTime - targetClip.startTime <= 240) {
+    const clipDir = path.join(store.getProjectDir(project.id), 'clips', targetClip.id);
+    fs.mkdirSync(clipDir, { recursive: true });
+    const tempAudio = path.join(clipDir, 'resync_probe.mp3');
+    const clipDur = Math.max(1, targetClip.endTime - targetClip.startTime);
+    try {
+      await runFFmpegSpawn([
+        '-loglevel',
+        'error',
+        '-y',
+        '-accurate_seek',
+        '-ss',
+        targetClip.startTime.toFixed(3),
+        '-i',
+        project.sourcePath,
+        '-t',
+        clipDur.toFixed(3),
+        '-vn',
+        '-af',
+        'highpass=f=85,lowpass=f=7600,aresample=async=1:first_pts=0',
+        '-ac',
+        '1',
+        '-ar',
+        '16000',
+        '-c:a',
+        'libmp3lame',
+        '-b:a',
+        '48k',
+        tempAudio,
+      ]);
+      const localSils = await detectSilences(tempAudio, -28, 0.11);
+      const absClipSils = localSils.map((s) => ({
+        start: Number((targetClip.startTime + s.start).toFixed(3)),
+        end: Number((targetClip.startTime + s.end).toFixed(3)),
+      }));
+      // Merge clip-window fine silences into project.silences
+      const outside = (project.silences || []).filter(
+        (s) => s.end <= targetClip.startTime || s.start >= targetClip.endTime
+      );
+      fineSilences = [...outside, ...absClipSils].sort((a, b) => a.start - b.start);
+      project.silences = fineSilences;
+    } catch {
+      fineSilences = await detectSilences(project.sourcePath, -28, 0.12);
+      project.silences = fineSilences;
+    }
+  } else {
+    fineSilences = await detectSilences(project.sourcePath, -28, 0.12);
+    project.silences = fineSilences;
+  }
+
   const maxDur = project.metadata?.duration;
 
-  if (project.transcript && project.transcript.length > 0) {
-    project.transcript = alignTranscriptWithVoiceActivity(project.transcript, fineSilences, maxDur);
+  if (!clipId && project.transcript && project.transcript.length > 0) {
+    project.transcript = alignTranscriptWithVoiceActivity(project.transcript, fineSilences, maxDur, {
+      windowStart: 0,
+      forceElasticCalibration: options?.forceElasticCalibration,
+    });
   }
 
   let alignedCount = project.transcript.length;
   for (const clip of project.clips) {
     if (clipId && clip.id !== clipId) continue;
-    if (clip.customSegments && clip.customSegments.length > 0) {
-      clip.customSegments = alignTranscriptWithVoiceActivity(clip.customSegments, fineSilences, maxDur);
-      alignedCount = clip.customSegments.length;
+    const baseSegs =
+      clip.customSegments && clip.customSegments.length > 0
+        ? clip.customSegments
+        : project.transcript.filter((s) => s.end > clip.startTime && s.start < clip.endTime);
+
+    if (baseSegs.length > 0) {
+      const aligned = alignTranscriptWithVoiceActivity(baseSegs, fineSilences, clip.endTime, {
+        windowStart: clip.startTime,
+        forceElasticCalibration: options?.forceElasticCalibration ?? true,
+      });
+      clip.customSegments = aligned;
+      clip.editingStatus = 'edited';
+      clip.updatedAt = new Date().toISOString();
+      if (clip.isFullVideoCaption) {
+        project.transcript = aligned;
+      }
+      alignedCount = aligned.length;
     }
   }
 
@@ -676,7 +1122,10 @@ export async function analyzeClipAudioAndGenerateCaptions(
         : project.transcript.filter((s) => s.end > clip.startTime && s.start < clip.endTime);
   }
 
-  const aligned = alignTranscriptWithVoiceActivity(rawSegments, absSilences, clip.endTime);
+  const aligned = alignTranscriptWithVoiceActivity(rawSegments, absSilences, clip.endTime, {
+    windowStart: clip.startTime,
+    forceElasticCalibration: true,
+  });
   clip.customSegments = aligned;
   clip.editingStatus = 'edited';
   clip.updatedAt = new Date().toISOString();

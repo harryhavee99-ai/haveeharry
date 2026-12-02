@@ -26,6 +26,7 @@ import {
   createInitialPipelineStages,
   createRealSampleVideoProject,
   createStandaloneTranscriptCaptionProject,
+  extractClipAudioWaveform,
   extractThumbnail,
   importTranscriptIntoProjectClip,
   isPipelineRunning,
@@ -1492,11 +1493,17 @@ async function createServer() {
     });
   });
 
-  // Acoustic Voiceover-to-Caption Re-Sync endpoint (snaps segment & word timestamps to exact speech waveform onsets)
+  // Acoustic Voiceover-to-Caption Re-Sync endpoint (snaps segment & word timestamps to exact speech waveform onsets & fixes stretch/drift)
   app.post('/api/projects/:id/resync-audio', async (req, res) => {
     try {
       const clipId = typeof req.body?.clipId === 'string' ? req.body.clipId : undefined;
-      const result = await resyncProjectCaptionsWithAudio(req.params.id, clipId);
+      const forceElasticCalibration =
+        typeof req.body?.forceElasticCalibration === 'boolean'
+          ? req.body.forceElasticCalibration
+          : true;
+      const result = await resyncProjectCaptionsWithAudio(req.params.id, clipId, {
+        forceElasticCalibration,
+      });
       res.json(result);
     } catch (err) {
       const safeErr = logBackendError({
@@ -1504,6 +1511,25 @@ async function createServer() {
         stage: 'caption_audio_resync',
         httpStatus: 500,
         route: 'POST /api/projects/:id/resync-audio',
+        error: err,
+      });
+      res.status(500).json({ error: safeErr });
+    }
+  });
+
+  // High-Resolution Clip Audio Waveform Peaks & Speech Islands endpoint for Live Audio-Caption Sync Bar
+  app.get('/api/projects/:id/clips/:clipId/waveform', async (req, res) => {
+    try {
+      const barsRaw = typeof req.query.bars === 'string' ? Number(req.query.bars) : 160;
+      const bars = Number.isFinite(barsRaw) ? Math.max(48, Math.min(320, Math.round(barsRaw))) : 160;
+      const payload = await extractClipAudioWaveform(req.params.id, req.params.clipId, bars);
+      res.json(payload);
+    } catch (err) {
+      const safeErr = logBackendError({
+        projectId: req.params.id,
+        stage: 'clip_audio_waveform',
+        httpStatus: 500,
+        route: 'GET /api/projects/:id/clips/:clipId/waveform',
         error: err,
       });
       res.status(500).json({ error: safeErr });

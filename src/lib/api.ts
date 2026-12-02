@@ -257,15 +257,29 @@ export const api = {
       body: JSON.stringify(payload ?? {}),
     }),
 
-  resyncAudioCaptions: (projectId: string, clipId?: string) =>
+  resyncAudioCaptions: (
+    projectId: string,
+    clipId?: string,
+    forceElasticCalibration = true
+  ) =>
     requestJson<{ project: ProjectRecord; alignedSegments: number }>(
       `/api/projects/${projectId}/resync-audio`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ clipId }),
+        body: JSON.stringify({ clipId, forceElasticCalibration }),
       }
     ),
+
+  getClipWaveform: (projectId: string, clipId: string, bars = 160) =>
+    requestJson<{
+      clipId: string;
+      clipStart: number;
+      clipEnd: number;
+      duration: number;
+      peaks: number[];
+      speechIslands: Array<{ start: number; end: number }>;
+    }>(`/api/projects/${projectId}/clips/${clipId}/waveform?bars=${bars}`),
 
   analyzeClipAudioCaptions: (projectId: string, clipId: string, language?: string) =>
     requestJson<{

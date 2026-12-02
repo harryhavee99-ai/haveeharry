@@ -409,10 +409,25 @@ export function EditorPage({
                   currentTime={playhead}
                   onTimeUpdate={setPlayhead}
                   previewRendered={previewRendered}
+                  enableLiveCaptionAdjust={true}
                   onManualFocalChange={(x, y) =>
                     commitChange((d) => {
                       d.framing.manualX = x;
                       d.framing.manualY = y;
+                      return d;
+                    })
+                  }
+                  onCaptionPositionChange={(horizontalOffset, verticalOffset, position) =>
+                    commitChange((d) => {
+                      d.captionStyle.horizontalOffset = horizontalOffset;
+                      d.captionStyle.verticalOffset = verticalOffset;
+                      d.captionStyle.position = position;
+                      return d;
+                    })
+                  }
+                  onSegmentsChange={(nextSegments) =>
+                    commitChange((d) => {
+                      d.customSegments = nextSegments;
                       return d;
                     })
                   }

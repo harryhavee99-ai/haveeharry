@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Play,
   Pause,
@@ -15,6 +15,13 @@ import {
   RefreshCw,
   ChevronLeft,
   ChevronRight,
+  AudioWaveform,
+  Repeat,
+  Edit3,
+  Check,
+  X,
+  Clock,
+  Sliders,
 } from 'lucide-react';
 import type {
   AspectRatio,
@@ -41,6 +48,14 @@ interface ClipPreviewPlayerProps {
   onManualFocalChange?: (x: number, y: number) => void;
   onAspectRatioChange?: (nextAspectRatio: AspectRatio, fitMode?: 'contain' | 'cover') => void;
   onQuickRenderH264Preview?: () => Promise<void> | void;
+  onCaptionPositionChange?: (
+    horizontalOffset: number,
+    verticalOffset: number,
+    position: 'top' | 'middle' | 'bottom'
+  ) => void;
+  onSegmentsChange?: (nextSegments: TranscriptSegment[]) => void;
+  onResyncAudio?: () => Promise<void> | void;
+  enableLiveCaptionAdjust?: boolean;
   maxHeightClass?: string;
   showControls?: boolean;
   showAspectRatioToolbar?: boolean;
@@ -56,6 +71,42 @@ const REVIEW_ASPECT_OPTIONS: Array<{ id: AspectRatio; label: string; short: stri
   { id: '4:5', label: '4:5 Portrait', short: '4:5' },
 ];
 
+function rebuildSegmentWordsProportional(seg: TranscriptSegment, newText?: string): TranscriptSegment {
+  const cleanText = (newText !== undefined ? newText : seg.text).trim();
+  const tokens = cleanText.split(/\s+/).filter(Boolean);
+  const start = Number(seg.start.toFixed(3));
+  const end = Number(Math.max(start + 0.18, seg.end).toFixed(3));
+  if (tokens.length === 0) {
+    return { ...seg, start, end, text: '', words: [] };
+  }
+  const dur = Math.max(0.18, end - start);
+  const weights = tokens.map((tok) => {
+    const pBonus = /[.!?؟۔]$/.test(tok) ? 0.55 : /[,;:—–\-]$/.test(tok) ? 0.28 : 0;
+    return Math.max(0.75, Math.min(3.0, tok.length * 0.22 + 0.5 + pBonus));
+  });
+  const totalW = weights.reduce((a, b) => a + b, 0);
+  let cursor = start;
+  const words: WordTiming[] = tokens.map((tok, i) => {
+    const slot = (weights[i] / totalW) * dur;
+    const wStart = Number(cursor.toFixed(3));
+    const wEnd = Number((i === tokens.length - 1 ? end : Math.min(end, cursor + slot)).toFixed(3));
+    cursor += slot;
+    return {
+      id: seg.words[i]?.id || `${seg.id}_w${i}`,
+      word: tok,
+      start: wStart,
+      end: Math.max(wStart + 0.04, wEnd),
+    };
+  });
+  return {
+    ...seg,
+    start,
+    end,
+    text: cleanText,
+    words,
+  };
+}
+
 export function ClipPreviewPlayer({
   project,
   clip,
@@ -65,6 +116,10 @@ export function ClipPreviewPlayer({
   onManualFocalChange,
   onAspectRatioChange,
   onQuickRenderH264Preview,
+  onCaptionPositionChange,
+  onSegmentsChange,
+  onResyncAudio,
+  enableLiveCaptionAdjust = false,
   maxHeightClass = 'max-h-[540px]',
   showControls = true,
   showAspectRatioToolbar = true,
@@ -75,6 +130,8 @@ export function ClipPreviewPlayer({
   const bgVideoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const waveformTrackRef = useRef<HTMLDivElement | null>(null);
+  const wordLaneRef = useRef<HTMLDivElement | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
@@ -89,6 +146,35 @@ export function ClipPreviewPlayer({
   const [localRenderDetail, setLocalRenderDetail] = useState<string | undefined>(undefined);
   const [proxyRepairing, setProxyRepairing] = useState(false);
   const [quickRenderingMp4, setQuickRenderingMp4] = useState(false);
+
+  // Live On-Screen Caption Drag & Inline Edit State
+  const [isDraggingCaptionOnScreen, setIsDraggingCaptionOnScreen] = useState(false);
+  const [editingOnScreenSegId, setEditingOnScreenSegId] = useState<string | null>(null);
+  const [editingOnScreenText, setEditingOnScreenText] = useState<string>('');
+
+  // Live Audio Waveform & Caption Sync Timeline State
+  const [waveformPeaks, setWaveformPeaks] = useState<number[]>([]);
+  const [speechIslands, setSpeechIslands] = useState<Array<{ start: number; end: number }>>([]);
+  const [loadingWaveform, setLoadingWaveform] = useState(false);
+  const [selectedSyncSegId, setSelectedSyncSegId] = useState<string | null>(null);
+  const [loopActiveLine, setLoopActiveLine] = useState(false);
+  const [shiftScope, setShiftScope] = useState<'active' | 'ripple' | 'all'>('active');
+  const [customShiftMs, setCustomShiftMs] = useState<number>(50);
+  const [resyncingLive, setResyncingLive] = useState(false);
+  const [showLiveSyncDock, setShowLiveSyncDock] = useState<boolean>(true);
+  const [timelineDragState, setTimelineDragState] = useState<{
+    segId: string;
+    mode: 'start' | 'end' | 'move';
+    initialClientX: number;
+    initialStart: number;
+    initialEnd: number;
+  } | null>(null);
+  const [wordBoundaryDrag, setWordBoundaryDrag] = useState<{
+    segId: string;
+    wordIdx: number; // boundary between wordIdx and wordIdx + 1
+    initialClientX: number;
+    initialBoundaryTime: number;
+  } | null>(null);
 
   // Interactive Review Aspect Ratio override (defaults to clip's configured aspect ratio, or 'original' when preserving original video)
   const defaultClipAspect: AspectRatio = useMemo(() => {
@@ -401,62 +487,6 @@ export function ClipPreviewPlayer({
     onTimeUpdate?.(r);
   };
 
-  // High-precision 60fps requestAnimationFrame playhead tracker while playing
-  useEffect(() => {
-    if (!isPlaying) return;
-    let rafId = 0;
-    const tick = () => {
-      const vid = videoRef.current;
-      if (vid && !vid.paused) {
-        if (showingRendered) {
-          setRelTime(vid.currentTime);
-        } else if (vid.currentTime >= clip.endTime) {
-          vid.currentTime = clip.startTime;
-          if (bgVideoRef.current) bgVideoRef.current.currentTime = clip.startTime;
-          if (audioRef.current) audioRef.current.currentTime = 0;
-          setRelTime(0);
-        } else {
-          setRelTime(Math.max(0, vid.currentTime - clip.startTime));
-        }
-      }
-      rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, showingRendered, clip.startTime, clip.endTime]);
-
-  // Compute active focal coordinates (AI Auto / Face Tracking / Manual)
-  const focalPoint = useMemo(() => {
-    if (clip.framing.mode === 'manual') {
-      return { x: clip.framing.manualX, y: clip.framing.manualY };
-    }
-    const kfs = clip.framing.focalKeyframes;
-    if (kfs.length === 0) {
-      return { x: clip.framing.manualX ?? 0.5, y: clip.framing.manualY ?? 0.45 };
-    }
-    if (clip.framing.mode === 'ai_auto' || kfs.length === 1) {
-      const avgX = kfs.reduce((a, b) => a + b.x, 0) / kfs.length;
-      const avgY = kfs.reduce((a, b) => a + b.y, 0) / kfs.length;
-      return { x: avgX, y: avgY };
-    }
-    const sorted = [...kfs].sort((a, b) => a.time - b.time);
-    let prev = sorted[0];
-    let next = sorted[sorted.length - 1];
-    for (let i = 0; i < sorted.length; i++) {
-      if (sorted[i].time <= relTime) prev = sorted[i];
-      if (sorted[i].time >= relTime) {
-        next = sorted[i];
-        break;
-      }
-    }
-    if (prev.time === next.time) return { x: prev.x, y: prev.y };
-    const ratioT = Math.max(0, Math.min(1, (relTime - prev.time) / (next.time - prev.time)));
-    return {
-      x: prev.x + (next.x - prev.x) * ratioT,
-      y: prev.y + (next.y - prev.y) * ratioT,
-    };
-  }, [clip.framing, relTime]);
-
   // Segments belonging to this clip (identical to server/renderer.ts -> getClipSegments)
   const clipSegments: TranscriptSegment[] = useMemo(() => {
     if (clip.customSegments && clip.customSegments.length > 0) {
@@ -515,12 +545,352 @@ export function ClipPreviewPlayer({
               break;
             }
           }
-          return { group, activeIdx, speaker: seg.speaker };
+          return { group, activeIdx, speaker: seg.speaker, segmentId: seg.id, segment: seg };
         }
       }
     }
     return null;
   }, [clip.captionStyle, clip.startTime, clipSegments, relTime]);
+
+  // Currently focused caption segment for live adjustment (either active under playhead or explicitly clicked)
+  const focusedSyncSegment = useMemo(() => {
+    if (clipSegments.length === 0) return null;
+    if (activeCaptionGroup?.segment) return activeCaptionGroup.segment;
+    if (selectedSyncSegId) {
+      const hit = clipSegments.find((s) => s.id === selectedSyncSegId);
+      if (hit) return hit;
+    }
+    const absNow = clip.startTime + relTime;
+    let closest = clipSegments[0];
+    let bestDist = Infinity;
+    for (const s of clipSegments) {
+      const dist =
+        absNow >= s.start && absNow <= s.end
+          ? 0
+          : Math.min(Math.abs(absNow - s.start), Math.abs(absNow - s.end));
+      if (dist < bestDist) {
+        bestDist = dist;
+        closest = s;
+      }
+    }
+    return closest;
+  }, [clipSegments, activeCaptionGroup, selectedSyncSegId, clip.startTime, relTime]);
+
+  // High-precision 60fps requestAnimationFrame playhead tracker while playing (with Active Line Loop support)
+  useEffect(() => {
+    if (!isPlaying) return;
+    let rafId = 0;
+    const tick = () => {
+      const vid = videoRef.current;
+      if (vid && !vid.paused) {
+        if (showingRendered) {
+          setRelTime(vid.currentTime);
+        } else if (loopActiveLine && focusedSyncSegment) {
+          const loopStart = Math.max(clip.startTime, focusedSyncSegment.start - 0.12);
+          const loopEnd = Math.min(clip.endTime, focusedSyncSegment.end + 0.15);
+          if (vid.currentTime >= loopEnd || vid.currentTime < loopStart - 0.25) {
+            vid.currentTime = loopStart;
+            if (bgVideoRef.current) bgVideoRef.current.currentTime = loopStart;
+          }
+          setRelTime(Math.max(0, vid.currentTime - clip.startTime));
+        } else if (vid.currentTime >= clip.endTime) {
+          vid.currentTime = clip.startTime;
+          if (bgVideoRef.current) bgVideoRef.current.currentTime = clip.startTime;
+          if (audioRef.current) audioRef.current.currentTime = 0;
+          setRelTime(0);
+        } else {
+          setRelTime(Math.max(0, vid.currentTime - clip.startTime));
+        }
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, showingRendered, clip.startTime, clip.endTime, loopActiveLine, focusedSyncSegment]);
+
+  // Compute active focal coordinates (AI Auto / Face Tracking / Manual)
+  const focalPoint = useMemo(() => {
+    if (clip.framing.mode === 'manual') {
+      return { x: clip.framing.manualX, y: clip.framing.manualY };
+    }
+    const kfs = clip.framing.focalKeyframes;
+    if (kfs.length === 0) {
+      return { x: clip.framing.manualX ?? 0.5, y: clip.framing.manualY ?? 0.45 };
+    }
+    if (clip.framing.mode === 'ai_auto' || kfs.length === 1) {
+      const avgX = kfs.reduce((a, b) => a + b.x, 0) / kfs.length;
+      const avgY = kfs.reduce((a, b) => a + b.y, 0) / kfs.length;
+      return { x: avgX, y: avgY };
+    }
+    const sorted = [...kfs].sort((a, b) => a.time - b.time);
+    let prev = sorted[0];
+    let next = sorted[sorted.length - 1];
+    for (let i = 0; i < sorted.length; i++) {
+      if (sorted[i].time <= relTime) prev = sorted[i];
+      if (sorted[i].time >= relTime) {
+        next = sorted[i];
+        break;
+      }
+    }
+    if (prev.time === next.time) return { x: prev.x, y: prev.y };
+    const ratioT = Math.max(0, Math.min(1, (relTime - prev.time) / (next.time - prev.time)));
+    return {
+      x: prev.x + (next.x - prev.x) * ratioT,
+      y: prev.y + (next.y - prev.y) * ratioT,
+    };
+  }, [clip.framing, relTime]);
+
+  const canInteractiveAdjustCaptions = Boolean(
+    enableLiveCaptionAdjust || onSegmentsChange || onCaptionPositionChange
+  );
+
+  // Load High-Resolution Clip Audio Waveform Peaks & Speech Islands for the Live Audio-Caption Sync Bar
+  const loadClipAudioWaveform = useCallback(async () => {
+    if (!project.id || !clip.id || !canInteractiveAdjustCaptions) return;
+    setLoadingWaveform(true);
+    try {
+      const res = await api.getClipWaveform(project.id, clip.id, 140);
+      if (Array.isArray(res.peaks) && res.peaks.length > 0) {
+        setWaveformPeaks(res.peaks);
+        setSpeechIslands(res.speechIslands || []);
+      }
+    } catch {
+      // Fallback: synthesize voice energy peaks from project.audioEnergy or clipSegments
+      const bars = 120;
+      const fallbackPeaks = Array.from({ length: bars }, (_, idx) => {
+        const absT = clip.startTime + ((idx + 0.5) / bars) * clipDuration;
+        const hitSeg = clipSegments.find((s) => absT >= s.start && absT <= s.end);
+        if (hitSeg) {
+          const hitWord = hitSeg.words.find((w) => absT >= w.start && absT <= w.end);
+          return hitWord ? 72 + ((idx * 13) % 22) : 42;
+        }
+        return 10;
+      });
+      setWaveformPeaks(fallbackPeaks);
+    } finally {
+      setLoadingWaveform(false);
+    }
+  }, [project.id, clip.id, clip.startTime, clipDuration, canInteractiveAdjustCaptions, clipSegments]);
+
+  useEffect(() => {
+    void loadClipAudioWaveform();
+  }, [project.id, clip.id, clip.startTime, clip.endTime]);
+
+  // Seek helper
+  const seekToClipRelative = useCallback(
+    (targetRelSec: number) => {
+      const clamped = Math.max(0, Math.min(clipDuration, Number(targetRelSec.toFixed(3))));
+      setRelTime(clamped);
+      onTimeUpdate?.(clamped);
+      if (videoRef.current) {
+        videoRef.current.currentTime = showingRendered ? clamped : clip.startTime + clamped;
+      }
+      if (bgVideoRef.current && !showingRendered) {
+        bgVideoRef.current.currentTime = clip.startTime + clamped;
+      }
+    },
+    [clipDuration, clip.startTime, showingRendered, onTimeUpdate]
+  );
+
+  // Helper to commit an updated segment list back to parent
+  const commitSegmentsUpdate = useCallback(
+    (updater: (prev: TranscriptSegment[]) => TranscriptSegment[]) => {
+      if (!onSegmentsChange) return;
+      const current = clipSegments.map((s) => ({
+        ...s,
+        words: s.words.map((w) => ({ ...w })),
+      }));
+      const next = updater(current).sort((a, b) => a.start - b.start);
+      onSegmentsChange(next);
+    },
+    [clipSegments, onSegmentsChange]
+  );
+
+  // Live Nudge / Ripple Shift Handler (shifts active line, from here onward, or all captions by deltaMs)
+  const handleLiveNudgeTiming = useCallback(
+    (deltaMs: number) => {
+      if (!onSegmentsChange || clipSegments.length === 0) return;
+      const deltaSec = deltaMs / 1000;
+      const anchorSeg = focusedSyncSegment ?? clipSegments[0];
+      commitSegmentsUpdate((list) =>
+        list.map((seg) => {
+          const shouldShift =
+            shiftScope === 'all' ||
+            (shiftScope === 'active' && seg.id === anchorSeg.id) ||
+            (shiftScope === 'ripple' && seg.start >= anchorSeg.start - 0.02);
+          if (!shouldShift) return seg;
+          const dur = Math.max(0.18, seg.end - seg.start);
+          const nextStart = Number(
+            Math.max(clip.startTime, Math.min(clip.endTime - 0.18, seg.start + deltaSec)).toFixed(3)
+          );
+          const nextEnd = Number(Math.min(clip.endTime, Math.max(nextStart + 0.18, nextStart + dur)).toFixed(3));
+          const actualDelta = nextStart - seg.start;
+          return {
+            ...seg,
+            start: nextStart,
+            end: nextEnd,
+            words: seg.words.map((w) => ({
+              ...w,
+              start: Number(Math.max(nextStart, w.start + actualDelta).toFixed(3)),
+              end: Number(Math.min(nextEnd, Math.max(nextStart + 0.04, w.end + actualDelta)).toFixed(3)),
+            })),
+          };
+        })
+      );
+    },
+    [onSegmentsChange, clipSegments, focusedSyncSegment, shiftScope, clip.startTime, clip.endTime, commitSegmentsUpdate]
+  );
+
+  // Tap-to-Sync: Stamp active caption's Start to current live audio playhead
+  const handleTapStampStart = useCallback(() => {
+    if (!onSegmentsChange || !focusedSyncSegment) return;
+    const playheadAbs = Number((clip.startTime + relTime).toFixed(3));
+    commitSegmentsUpdate((list) =>
+      list.map((seg) => {
+        if (seg.id !== focusedSyncSegment.id) return seg;
+        const nextStart = Math.max(clip.startTime, Math.min(clip.endTime - 0.2, playheadAbs));
+        const nextEnd = Math.max(nextStart + 0.25, seg.end);
+        return rebuildSegmentWordsProportional({ ...seg, start: nextStart, end: nextEnd });
+      })
+    );
+  }, [onSegmentsChange, focusedSyncSegment, clip.startTime, clip.endTime, relTime, commitSegmentsUpdate]);
+
+  // Tap-to-Sync: Stamp active caption's End to current live audio playhead and advance to next line
+  const handleTapStampEndAndNext = useCallback(() => {
+    if (!onSegmentsChange || !focusedSyncSegment) return;
+    const playheadAbs = Number((clip.startTime + relTime).toFixed(3));
+    const idx = clipSegments.findIndex((s) => s.id === focusedSyncSegment.id);
+    const nextSeg = idx >= 0 && idx + 1 < clipSegments.length ? clipSegments[idx + 1] : null;
+    commitSegmentsUpdate((list) =>
+      list.map((seg) => {
+        if (seg.id === focusedSyncSegment.id) {
+          const nextEnd = Math.min(clip.endTime, Math.max(seg.start + 0.2, playheadAbs));
+          return rebuildSegmentWordsProportional({ ...seg, end: nextEnd });
+        }
+        return seg;
+      })
+    );
+    if (nextSeg) {
+      setSelectedSyncSegId(nextSeg.id);
+    }
+  }, [onSegmentsChange, focusedSyncSegment, clip.startTime, clip.endTime, relTime, clipSegments, commitSegmentsUpdate]);
+
+  // Bring Active Line (or Active + Following in Ripple mode) to current playhead
+  const handleBringLineToPlayhead = useCallback(() => {
+    if (!onSegmentsChange || !focusedSyncSegment) return;
+    const playheadAbs = Number((clip.startTime + relTime).toFixed(3));
+    const deltaSec = playheadAbs - focusedSyncSegment.start;
+    handleLiveNudgeTiming(Math.round(deltaSec * 1000));
+  }, [onSegmentsChange, focusedSyncSegment, clip.startTime, relTime, handleLiveNudgeTiming]);
+
+  // Global window pointer move/up listeners for live timeline segment dragging and per-word boundary dragging
+  useEffect(() => {
+    if (!timelineDragState || !onSegmentsChange) return;
+    const onMove = (e: PointerEvent) => {
+      const trackEl = waveformTrackRef.current;
+      if (!trackEl) return;
+      const rect = trackEl.getBoundingClientRect();
+      const dxPx = e.clientX - timelineDragState.initialClientX;
+      const deltaSec = (dxPx / Math.max(120, rect.width)) * clipDuration;
+
+      commitSegmentsUpdate((list) =>
+        list.map((seg) => {
+          if (seg.id !== timelineDragState.segId) return seg;
+          const dur = Math.max(0.2, timelineDragState.initialEnd - timelineDragState.initialStart);
+          if (timelineDragState.mode === 'move') {
+            const nextStart = Number(
+              Math.max(
+                clip.startTime,
+                Math.min(clip.endTime - dur, timelineDragState.initialStart + deltaSec)
+              ).toFixed(3)
+            );
+            const nextEnd = Number(Math.min(clip.endTime, nextStart + dur).toFixed(3));
+            const shift = nextStart - seg.start;
+            return {
+              ...seg,
+              start: nextStart,
+              end: nextEnd,
+              words: seg.words.map((w) => ({
+                ...w,
+                start: Number((w.start + shift).toFixed(3)),
+                end: Number((w.end + shift).toFixed(3)),
+              })),
+            };
+          } else if (timelineDragState.mode === 'start') {
+            const nextStart = Number(
+              Math.max(
+                clip.startTime,
+                Math.min(timelineDragState.initialEnd - 0.2, timelineDragState.initialStart + deltaSec)
+              ).toFixed(3)
+            );
+            return rebuildSegmentWordsProportional({
+              ...seg,
+              start: nextStart,
+              end: timelineDragState.initialEnd,
+            });
+          } else {
+            const nextEnd = Number(
+              Math.min(
+                clip.endTime,
+                Math.max(timelineDragState.initialStart + 0.2, timelineDragState.initialEnd + deltaSec)
+              ).toFixed(3)
+            );
+            return rebuildSegmentWordsProportional({
+              ...seg,
+              start: timelineDragState.initialStart,
+              end: nextEnd,
+            });
+          }
+        })
+      );
+    };
+    const onUp = () => setTimelineDragState(null);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+  }, [timelineDragState, onSegmentsChange, clipDuration, clip.startTime, clip.endTime, commitSegmentsUpdate]);
+
+  useEffect(() => {
+    if (!wordBoundaryDrag || !onSegmentsChange) return;
+    const onMove = (e: PointerEvent) => {
+      const laneEl = wordLaneRef.current;
+      if (!laneEl) return;
+      const rect = laneEl.getBoundingClientRect();
+      const targetSeg = clipSegments.find((s) => s.id === wordBoundaryDrag.segId);
+      if (!targetSeg) return;
+      const segDur = Math.max(0.2, targetSeg.end - targetSeg.start);
+      const dxPx = e.clientX - wordBoundaryDrag.initialClientX;
+      const deltaSec = (dxPx / Math.max(120, rect.width)) * segDur;
+
+      commitSegmentsUpdate((list) =>
+        list.map((seg) => {
+          if (seg.id !== wordBoundaryDrag.segId) return seg;
+          const words = seg.words.map((w) => ({ ...w }));
+          const leftW = words[wordBoundaryDrag.wordIdx];
+          const rightW = words[wordBoundaryDrag.wordIdx + 1];
+          if (!leftW || !rightW) return seg;
+          const minT = leftW.start + 0.04;
+          const maxT = rightW.end - 0.04;
+          const nextBoundary = Number(
+            Math.max(minT, Math.min(maxT, wordBoundaryDrag.initialBoundaryTime + deltaSec)).toFixed(3)
+          );
+          leftW.end = nextBoundary;
+          rightW.start = nextBoundary;
+          return { ...seg, words };
+        })
+      );
+    };
+    const onUp = () => setWordBoundaryDrag(null);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+  }, [wordBoundaryDrag, onSegmentsChange, clipSegments, commitSegmentsUpdate]);
 
   // Emphasized keyword callout check
   const activeKeyword = useMemo(() => {
@@ -1090,7 +1460,19 @@ export function ClipPreviewPlayer({
               </div>
             ))}
 
-        {/* Synchronized Word-Level Captions Overlay — 1:1 WYSIWYG match with FFmpeg ASS Subtitle Burn-In */}
+        {/* Magnetic Alignment Guides while dragging caption directly on the video screen */}
+        {isDraggingCaptionOnScreen && !showingRendered && (
+          <div className="absolute inset-0 z-30 pointer-events-none">
+            <div className="absolute top-0 bottom-0 left-1/2 -translate-x-1/2 border-l border-dashed border-[#10B981]/75" />
+            <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 border-t border-dashed border-[#D4AF37]/55" />
+            <div className="absolute left-0 right-0 top-[82%] border-t border-dotted border-[#10B981]/50" />
+            <div className="absolute top-10 left-1/2 -translate-x-1/2 px-2.5 py-1 rounded-md bg-black/85 border border-[#10B981]/60 font-mono text-[10px] font-semibold text-emerald-300 tabular-nums shadow-lg">
+              Position X: {Math.round(cs.horizontalOffset ?? 50)}% · Y: {Math.round(cs.verticalOffset)}% ({cs.position.toUpperCase()})
+            </div>
+          </div>
+        )}
+
+        {/* Synchronized Word-Level Captions Overlay — 1:1 WYSIWYG match with FFmpeg ASS Subtitle Burn-In + Direct On-Screen Drag & Click-to-Edit */}
         {!showingRendered && cs.enabled && activeCaptionGroup && (() => {
           const hexToRgba = (hex: string, alpha = 1) => {
             const clean = (hex || '#FFFFFF').replace('#', '').trim();
@@ -1112,9 +1494,75 @@ export function ClipPreviewPlayer({
           const strokeAlpha = Math.max(0, Math.min(1, cs.strokeOpacity ?? 1));
           const shadowAlpha = Math.max(0, Math.min(1, cs.shadowOpacity ?? 0.85));
           const glowAlpha = Math.max(0, Math.min(1, cs.glowOpacity ?? 0.9));
+          const isEditingThisOnScreen = editingOnScreenSegId === activeCaptionGroup.segmentId;
+
+          const handleCaptionDragStart = (e: React.PointerEvent<HTMLDivElement>) => {
+            if (!onCaptionPositionChange || isEditingThisOnScreen) return;
+            e.stopPropagation();
+            setIsDraggingCaptionOnScreen(true);
+            e.currentTarget.setPointerCapture(e.pointerId);
+          };
+
+          const handleCaptionDragMove = (e: React.PointerEvent<HTMLDivElement>) => {
+            if (!isDraggingCaptionOnScreen || !onCaptionPositionChange || !containerRef.current) return;
+            e.stopPropagation();
+            const rect = containerRef.current.getBoundingClientRect();
+            const relX = ((e.clientX - rect.left) / Math.max(100, rect.width)) * 100;
+            const relY = ((e.clientY - rect.top) / Math.max(100, rect.height)) * 100;
+            let nextX = Math.max(10, Math.min(90, Math.round(relX)));
+            let nextY = Math.max(6, Math.min(94, Math.round(relY)));
+            // Magnetic center snap within 2.5%
+            if (Math.abs(nextX - 50) <= 2.5) nextX = 50;
+            if (Math.abs(nextY - 50) <= 2) nextY = 50;
+            if (Math.abs(nextY - 82) <= 2) nextY = 82;
+            const nextPos: 'top' | 'middle' | 'bottom' =
+              nextY < 34 ? 'top' : nextY < 66 ? 'middle' : 'bottom';
+            onCaptionPositionChange(nextX, nextY, nextPos);
+          };
+
+          const handleCaptionDragEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+            if (!isDraggingCaptionOnScreen) return;
+            e.stopPropagation();
+            setIsDraggingCaptionOnScreen(false);
+          };
+
+          const startInlineTextEdit = (e: React.MouseEvent) => {
+            if (!onSegmentsChange) return;
+            e.stopPropagation();
+            if (videoRef.current && !videoRef.current.paused) {
+              videoRef.current.pause();
+              bgVideoRef.current?.pause();
+              audioRef.current?.pause();
+              setIsPlaying(false);
+            }
+            setEditingOnScreenSegId(activeCaptionGroup.segmentId);
+            setEditingOnScreenText(activeCaptionGroup.segment.text);
+            setSelectedSyncSegId(activeCaptionGroup.segmentId);
+          };
+
+          const commitInlineTextEdit = () => {
+            if (!editingOnScreenSegId || !onSegmentsChange) {
+              setEditingOnScreenSegId(null);
+              return;
+            }
+            const clean = editingOnScreenText.trim();
+            if (clean) {
+              commitSegmentsUpdate((list) =>
+                list.map((seg) =>
+                  seg.id === editingOnScreenSegId ? rebuildSegmentWordsProportional(seg, clean) : seg
+                )
+              );
+            }
+            setEditingOnScreenSegId(null);
+          };
 
           return (
           <div
+            onPointerDown={handleCaptionDragStart}
+            onPointerMove={handleCaptionDragMove}
+            onPointerUp={handleCaptionDragEnd}
+            onPointerCancel={handleCaptionDragEnd}
+            onDoubleClick={startInlineTextEdit}
             style={{
               // Match libass Alignment (1-3 bottom anchor, 4-6 middle anchor, 7-9 top anchor) & MarginV exactly:
               ...(cs.position === 'top'
@@ -1135,7 +1583,13 @@ export function ClipPreviewPlayer({
               width: `${100 - wysiwygMetrics.marginHPercent * 2}%`,
               textAlign: cs.alignment,
             }}
-            className={`absolute z-30 pointer-events-none flex ${
+            className={`absolute z-30 flex group ${
+              canInteractiveAdjustCaptions ? 'pointer-events-auto' : 'pointer-events-none'
+            } ${
+              onCaptionPositionChange && !isEditingThisOnScreen
+                ? 'cursor-grab active:cursor-grabbing'
+                : ''
+            } ${
               cs.alignment === 'left'
                 ? 'justify-start'
                 : cs.alignment === 'right'
@@ -1143,6 +1597,69 @@ export function ClipPreviewPlayer({
                   : 'justify-center'
             }`}
           >
+            {/* Interactive On-Video Hover Toolbar (Drag to Move / Click to Edit Text Live) */}
+            {canInteractiveAdjustCaptions && !isEditingThisOnScreen && (
+              <div className="opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute -top-7 left-1/2 -translate-x-1/2 z-40 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-black/85 border border-[#10B981]/50 text-[10px] text-emerald-200 whitespace-nowrap shadow-lg">
+                {onCaptionPositionChange && (
+                  <span className="inline-flex items-center gap-1">
+                    <Move className="w-2.5 h-2.5 text-[#F5C451]" />
+                    Drag to position
+                  </span>
+                )}
+                {onSegmentsChange && (
+                  <button
+                    type="button"
+                    onClick={startInlineTextEdit}
+                    className="inline-flex items-center gap-1 pl-1.5 border-l border-white/20 text-[#F5C451] hover:text-white font-semibold"
+                  >
+                    <Edit3 className="w-2.5 h-2.5" />
+                    Edit text live
+                  </button>
+                )}
+              </div>
+            )}
+
+            {isEditingThisOnScreen ? (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                onPointerDown={(e) => e.stopPropagation()}
+                className="w-full max-w-[95%] p-2 rounded-xl bg-[#050C08]/95 border-2 border-[#10B981] shadow-2xl space-y-1.5"
+              >
+                <div className="flex items-center justify-between text-[10px] text-emerald-300 font-mono">
+                  <span>
+                    LIVE ON-SCREEN CAPTION EDIT ({formatTimecode(activeCaptionGroup.segment.start - clip.startTime, true)} →{' '}
+                    {formatTimecode(activeCaptionGroup.segment.end - clip.startTime, true)})
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={commitInlineTextEdit}
+                      className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded bg-[#059669] text-white font-semibold hover:bg-[#10B981]"
+                    >
+                      <Check className="w-3 h-3" /> Save
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingOnScreenSegId(null)}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 hover:text-white"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+                <input
+                  type="text"
+                  autoFocus
+                  value={editingOnScreenText}
+                  onChange={(e) => setEditingOnScreenText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') commitInlineTextEdit();
+                    if (e.key === 'Escape') setEditingOnScreenSegId(null);
+                  }}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#09150F] border border-[#D4AF37]/45 text-white text-sm font-medium focus:outline-none focus:border-[#10B981]"
+                />
+              </div>
+            ) : (
             <div
               dir={
                 isRtlText(activeCaptionGroup.group.map((w) => w.word).join(' ')) ? 'rtl' : 'ltr'
@@ -1177,6 +1694,10 @@ export function ClipPreviewPlayer({
                     : undefined,
               }}
               className={`inline-block max-w-full ${
+                canInteractiveAdjustCaptions
+                  ? 'ring-1 ring-transparent group-hover:ring-[#10B981]/65 transition-shadow'
+                  : ''
+              } ${
                 cs.animation === 'pop'
                   ? 'animate-caption-pop'
                   : cs.animation === 'slide'
@@ -1312,12 +1833,13 @@ export function ClipPreviewPlayer({
                 );
               })}
             </div>
+            )}
           </div>
           );
         })()}
       </div>
 
-      {/* High-End Transport Controls (Play/Pause, Frame-Step, Scrubber, Speed, Audio & Fullscreen) */}
+      {/* High-End Transport Controls (Play/Pause, Frame-Step, Scrubber, Loop Line, Speed, Audio & Fullscreen) */}
       {showControls && (
         <div className="w-full mt-3 flex flex-wrap items-center gap-2 px-1">
           <button
@@ -1383,21 +1905,31 @@ export function ClipPreviewPlayer({
             value={Math.min(clipDuration, relTime)}
             onChange={(e) => {
               const val = Number(e.target.value);
-              setRelTime(val);
-              onTimeUpdate?.(val);
-              if (videoRef.current) {
-                videoRef.current.currentTime = showingRendered ? val : clip.startTime + val;
-              }
-              if (bgVideoRef.current && !showingRendered) {
-                bgVideoRef.current.currentTime = clip.startTime + val;
-              }
+              seekToClipRelative(val);
             }}
-            className="flex-1 min-w-[90px] accent-[#10B981] h-1.5 bg-[#132219] rounded-lg cursor-pointer"
+            className="flex-1 min-w-[80px] accent-[#10B981] h-1.5 bg-[#132219] rounded-lg cursor-pointer"
           />
 
           <span className="font-mono text-xs text-zinc-300 tabular-nums whitespace-nowrap shrink-0">
             {formatTimecode(relTime, true)} / {formatTimecode(clipDuration, true)}
           </span>
+
+          {/* Loop Active Caption Line Toggle */}
+          {clipSegments.length > 0 && !showingRendered && (
+            <button
+              type="button"
+              onClick={() => setLoopActiveLine((v) => !v)}
+              title="Loop current caption line playback continuously while fine-tuning its timing"
+              className={`h-9 px-2 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 transition-colors ${
+                loopActiveLine
+                  ? 'bg-[#059669]/30 border-[#10B981] text-emerald-200'
+                  : 'bg-[#0E1913] hover:bg-[#14241B] border-[#D4AF37]/20 text-zinc-300'
+              }`}
+            >
+              <Repeat className="w-3.5 h-3.5 text-[#F5C451]" />
+              <span className="hidden sm:inline">Loop Line</span>
+            </button>
+          )}
 
           {/* Playback Speed Selector */}
           <select
@@ -1438,6 +1970,429 @@ export function ClipPreviewPlayer({
           >
             <Maximize className="w-3.5 h-3.5" />
           </button>
+        </div>
+      )}
+
+      {/* LIVE AUDIO WAVEFORM & INTERACTIVE CAPTION SYNC DOCK (Directly below video player) */}
+      {canInteractiveAdjustCaptions && !showingRendered && (
+        <div className="w-full mt-3 rounded-xl bg-[#07130D] border border-[#10B981]/30 p-3 space-y-2.5 shadow-lg">
+          {/* Header Bar: Title + One-Click Auto-Sync to Voice Audio + Toggle */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-white">
+                <AudioWaveform className="w-3.5 h-3.5 text-[#10B981]" />
+                Live Audio Waveform &amp; Caption Sync
+              </span>
+              <span className="text-[11px] text-zinc-400">
+                · Drag captions on screen or timeline · Click caption to edit
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={resyncingLive}
+                onClick={async () => {
+                  setResyncingLive(true);
+                  try {
+                    if (onResyncAudio) {
+                      await onResyncAudio();
+                    } else {
+                      const res = await api.resyncAudioCaptions(project.id, clip.id, true);
+                      const updatedClip = res.project.clips.find((c) => c.id === clip.id);
+                      if (updatedClip?.customSegments && onSegmentsChange) {
+                        onSegmentsChange(updatedClip.customSegments);
+                      }
+                    }
+                    await loadClipAudioWaveform();
+                  } finally {
+                    setResyncingLive(false);
+                  }
+                }}
+                title="Run acoustic speech-onset detection & elastic duration calibration to lock all captions to real voice audio"
+                className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-[#059669] hover:bg-[#10B981] text-white text-[11px] font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                {resyncingLive ? (
+                  <Loader2 className="w-3 h-3 animate-spin text-[#FEF3C7]" />
+                ) : (
+                  <Sparkles className="w-3 h-3 text-[#FEF3C7]" />
+                )}
+                {resyncingLive ? 'Locking to Voice...' : 'Re-Sync to Audio'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowLiveSyncDock((v) => !v)}
+                className="h-7 px-2 rounded-lg bg-[#0E1913] hover:bg-[#14241B] border border-[#D4AF37]/20 text-[10px] font-medium text-zinc-300 whitespace-nowrap shrink-0"
+              >
+                {showLiveSyncDock ? 'Hide Sync Bar' : 'Show Sync Bar'}
+              </button>
+            </div>
+          </div>
+
+          {showLiveSyncDock && (
+            <>
+              {/* 1. Interactive Voice Peak Audio Waveform + Draggable Caption Segment Blocks */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[10px] text-zinc-400 font-mono">
+                  <span>
+                    VOICE WAVEFORM &amp; CAPTION TRACK ({clipSegments.length} lines · drag block edges to resize or body to slide)
+                  </span>
+                  <span className="text-emerald-300 tabular-nums">
+                    Playhead: {relTime.toFixed(2)}s / {clipDuration.toFixed(2)}s
+                  </span>
+                </div>
+
+                <div
+                  ref={waveformTrackRef}
+                  onClick={(e) => {
+                    if (timelineDragState) return;
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const clickRatio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(100, rect.width)));
+                    seekToClipRelative(clickRatio * clipDuration);
+                  }}
+                  className="relative h-16 w-full rounded-lg bg-[#040B07] border border-[#10B981]/25 overflow-hidden cursor-pointer select-none"
+                >
+                  {/* Acoustic Speech Island Highlights */}
+                  {speechIslands.map((isl, idx) => {
+                    const leftPct = Math.max(0, Math.min(100, (isl.start / clipDuration) * 100));
+                    const widthPct = Math.max(0.5, Math.min(100 - leftPct, ((isl.end - isl.start) / clipDuration) * 100));
+                    return (
+                      <div
+                        key={`isl_${idx}`}
+                        style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                        className="absolute inset-y-0 bg-[#10B981]/[0.06] border-x border-[#10B981]/15 pointer-events-none"
+                      />
+                    );
+                  })}
+
+                  {/* Voice Peak Waveform Bars */}
+                  <div className="absolute inset-0 flex items-end justify-between px-0.5 pb-1 pt-5 gap-[1px] pointer-events-none">
+                    {(waveformPeaks.length > 0 ? waveformPeaks : Array.from({ length: 100 }, () => 25)).map(
+                      (peak, idx, arr) => {
+                        const barTime = ((idx + 0.5) / arr.length) * clipDuration;
+                        const isPassed = barTime <= relTime;
+                        const isVoicePeak = peak >= 28;
+                        return (
+                          <div
+                            key={idx}
+                            style={{ height: `${Math.max(10, Math.min(100, peak))}%` }}
+                            className={`flex-1 rounded-t-[1px] transition-colors ${
+                              isPassed
+                                ? isVoicePeak
+                                  ? 'bg-[#10B981]/75'
+                                  : 'bg-[#10B981]/30'
+                                : isVoicePeak
+                                  ? 'bg-[#D4AF37]/55'
+                                  : 'bg-zinc-700/40'
+                            }`}
+                          />
+                        );
+                      }
+                    )}
+                  </div>
+
+                  {/* Draggable Caption Phrase Blocks on top of Waveform */}
+                  {clipSegments.map((seg) => {
+                    const relStart = Math.max(0, seg.start - clip.startTime);
+                    const relEnd = Math.min(clipDuration, Math.max(relStart + 0.15, seg.end - clip.startTime));
+                    const leftPct = Math.max(0, Math.min(99, (relStart / clipDuration) * 100));
+                    const widthPct = Math.max(1.5, Math.min(100 - leftPct, ((relEnd - relStart) / clipDuration) * 100));
+                    const isFocused = focusedSyncSegment?.id === seg.id;
+                    const isPlayingNow = activeCaptionGroup?.segmentId === seg.id;
+
+                    return (
+                      <div
+                        key={seg.id}
+                        style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedSyncSegId(seg.id);
+                          seekToClipRelative(relStart + 0.02);
+                        }}
+                        onPointerDown={(e) => {
+                          if (!onSegmentsChange) return;
+                          e.stopPropagation();
+                          setSelectedSyncSegId(seg.id);
+                          setTimelineDragState({
+                            segId: seg.id,
+                            mode: 'move',
+                            initialClientX: e.clientX,
+                            initialStart: seg.start,
+                            initialEnd: seg.end,
+                          });
+                        }}
+                        title={`${seg.text} (${relStart.toFixed(2)}s → ${relEnd.toFixed(2)}s)\nDrag body to move · Drag left/right edges to trim`}
+                        className={`absolute top-1.5 bottom-1.5 rounded-md border flex items-center justify-between overflow-hidden transition-colors ${
+                          onSegmentsChange ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
+                        } ${
+                          isPlayingNow
+                            ? 'bg-[#059669]/75 border-[#F5C451] text-white z-20 shadow-md'
+                            : isFocused
+                              ? 'bg-[#10B981]/45 border-[#10B981] text-emerald-100 z-10'
+                              : 'bg-[#0F2419]/75 border-[#10B981]/35 text-zinc-200 hover:bg-[#143323]/85'
+                        }`}
+                      >
+                        {/* Left Edge Start Trim Handle */}
+                        {onSegmentsChange && (
+                          <div
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                              setSelectedSyncSegId(seg.id);
+                              setTimelineDragState({
+                                segId: seg.id,
+                                mode: 'start',
+                                initialClientX: e.clientX,
+                                initialStart: seg.start,
+                                initialEnd: seg.end,
+                              });
+                            }}
+                            title="Drag left edge to adjust caption start time"
+                            className="w-1.5 h-full bg-[#F5C451]/70 hover:bg-[#F5C451] cursor-ew-resize shrink-0"
+                          />
+                        )}
+
+                        <span className="px-1.5 text-[10px] font-medium truncate select-none">
+                          {seg.text}
+                        </span>
+
+                        {/* Right Edge End Trim Handle */}
+                        {onSegmentsChange && (
+                          <div
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                              setSelectedSyncSegId(seg.id);
+                              setTimelineDragState({
+                                segId: seg.id,
+                                mode: 'end',
+                                initialClientX: e.clientX,
+                                initialStart: seg.start,
+                                initialEnd: seg.end,
+                              });
+                            }}
+                            title="Drag right edge to adjust caption end time"
+                            className="w-1.5 h-full bg-[#F5C451]/70 hover:bg-[#F5C451] cursor-ew-resize shrink-0"
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {/* Live Playhead Vertical Indicator */}
+                  <div
+                    style={{ left: `${Math.max(0, Math.min(100, (relTime / clipDuration) * 100))}%` }}
+                    className="absolute inset-y-0 w-0.5 bg-[#F5C451] shadow-[0_0_8px_#F5C451] z-30 pointer-events-none"
+                  />
+                </div>
+              </div>
+
+              {/* 2. Per-Word Live Timing Handles for Focused Caption Line */}
+              {focusedSyncSegment && onSegmentsChange && (
+                <div className="p-2 rounded-lg bg-[#0A1811] border border-[#D4AF37]/20 space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
+                    <span className="font-semibold text-emerald-300 truncate max-w-[65%]">
+                      Active Line Words: &ldquo;{focusedSyncSegment.text}&rdquo;
+                    </span>
+                    <span className="font-mono text-zinc-400 tabular-nums">
+                      {Math.max(0, focusedSyncSegment.start - clip.startTime).toFixed(2)}s →{' '}
+                      {Math.max(0, focusedSyncSegment.end - clip.startTime).toFixed(2)}s (drag dividers between words or ±30ms)
+                    </span>
+                  </div>
+
+                  <div
+                    ref={wordLaneRef}
+                    className="flex flex-wrap items-center gap-1 pt-0.5"
+                  >
+                    {focusedSyncSegment.words.map((w, wIdx) => {
+                      const absNow = clip.startTime + relTime;
+                      const isWordSpeaking = absNow >= w.start - 0.02 && absNow <= w.end + 0.02;
+                      const relWStart = Math.max(0, w.start - clip.startTime);
+                      const relWEnd = Math.max(0, w.end - clip.startTime);
+
+                      const nudgeSingleWord = (deltaSec: number) => {
+                        commitSegmentsUpdate((list) =>
+                          list.map((seg) => {
+                            if (seg.id !== focusedSyncSegment.id) return seg;
+                            const words = seg.words.map((item) => ({ ...item }));
+                            const cur = words[wIdx];
+                            if (!cur) return seg;
+                            const dur = Math.max(0.06, cur.end - cur.start);
+                            const nextStart = Number(
+                              Math.max(seg.start, Math.min(seg.end - 0.06, cur.start + deltaSec)).toFixed(3)
+                            );
+                            const nextEnd = Number(Math.min(seg.end, nextStart + dur).toFixed(3));
+                            cur.start = nextStart;
+                            cur.end = nextEnd;
+                            if (wIdx > 0 && words[wIdx - 1].end > nextStart) {
+                              words[wIdx - 1].end = nextStart;
+                            }
+                            if (wIdx + 1 < words.length && words[wIdx + 1].start < nextEnd) {
+                              words[wIdx + 1].start = nextEnd;
+                            }
+                            return { ...seg, words };
+                          })
+                        );
+                      };
+
+                      return (
+                        <React.Fragment key={w.id || `${focusedSyncSegment.id}_w_${wIdx}`}>
+                          <div
+                            onClick={() => seekToClipRelative(relWStart)}
+                            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] cursor-pointer transition-colors ${
+                              isWordSpeaking
+                                ? 'bg-[#059669]/35 border-[#F5C451] text-white font-semibold'
+                                : 'bg-[#0E1D15] border-[#10B981]/25 text-zinc-200 hover:border-[#10B981]/60'
+                            }`}
+                          >
+                            <span>{w.word}</span>
+                            <span className="font-mono text-[9px] text-zinc-400 tabular-nums">
+                              {relWStart.toFixed(2)}s-{relWEnd.toFixed(2)}s
+                            </span>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                nudgeSingleWord(-0.03);
+                              }}
+                              title="Shift this word 30ms earlier"
+                              className="px-1 rounded bg-black/40 hover:bg-black/70 text-[9px] font-mono text-zinc-300"
+                            >
+                              -30ms
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                nudgeSingleWord(0.03);
+                              }}
+                              title="Shift this word 30ms later"
+                              className="px-1 rounded bg-black/40 hover:bg-black/70 text-[9px] font-mono text-emerald-300"
+                            >
+                              +30ms
+                            </button>
+                          </div>
+
+                          {/* Draggable Word Boundary Handle between wordIdx and wordIdx + 1 */}
+                          {wIdx < focusedSyncSegment.words.length - 1 && (
+                            <div
+                              onPointerDown={(e) => {
+                                e.stopPropagation();
+                                setWordBoundaryDrag({
+                                  segId: focusedSyncSegment.id,
+                                  wordIdx: wIdx,
+                                  initialClientX: e.clientX,
+                                  initialBoundaryTime: w.end,
+                                });
+                              }}
+                              title="Drag left or right to adjust boundary timing between these two words"
+                              className="h-6 w-2 rounded bg-[#D4AF37]/30 hover:bg-[#F5C451] cursor-ew-resize flex items-center justify-center text-[9px] text-black font-bold select-none"
+                            >
+                              ⋮
+                            </div>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* 3. Live Tap-to-Sync Buttons + Quick Nudge (-100ms/-50ms/+50ms/+100ms) + Ripple Shift From Here Onward */}
+              {onSegmentsChange && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#10B981]/15">
+                  {/* Tap-to-Sync while video plays */}
+                  <div className="flex flex-wrap items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={handleTapStampStart}
+                      title="Stamp active caption line's Start timestamp to the current audio playhead"
+                      className="h-7 px-2.5 rounded-md bg-[#0E1F16] hover:bg-[#142E21] border border-[#10B981]/40 text-[10px] font-semibold text-emerald-200 inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                    >
+                      <Clock className="w-3 h-3 text-[#10B981]" />
+                      Stamp Start Now
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleTapStampEndAndNext}
+                      title="Stamp active caption line's End timestamp to current audio playhead and advance to next line"
+                      className="h-7 px-2.5 rounded-md bg-[#0E1F16] hover:bg-[#142E21] border border-[#D4AF37]/40 text-[10px] font-semibold text-[#FEF3C7] inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                    >
+                      <Clock className="w-3 h-3 text-[#F5C451]" />
+                      Stamp End &amp; Next
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleBringLineToPlayhead}
+                      title="Snap active caption line (and following lines if Ripple is active) to start right at current playhead"
+                      className="h-7 px-2 rounded-md bg-[#0E1913] hover:bg-[#14241B] border border-white/15 text-[10px] font-medium text-zinc-200 whitespace-nowrap shrink-0"
+                    >
+                      Snap to Playhead
+                    </button>
+                  </div>
+
+                  {/* Scope Selector (Active Line | From Here Onward Ripple | All Captions) + Quick Nudge */}
+                  <div className="flex flex-wrap items-center gap-1">
+                    <div className="inline-flex rounded-md overflow-hidden border border-[#D4AF37]/25 bg-[#09130D]">
+                      {(
+                        [
+                          ['active', 'Active Line'],
+                          ['ripple', 'From Here Onward'],
+                          ['all', 'All Lines'],
+                        ] as const
+                      ).map(([id, label]) => (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => setShiftScope(id)}
+                          className={`px-2 py-1 text-[10px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                            shiftScope === id
+                              ? 'bg-[#059669] text-white font-semibold'
+                              : 'text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {([-100, -50, 50, 100] as const).map((delta) => (
+                      <button
+                        key={delta}
+                        type="button"
+                        onClick={() => handleLiveNudgeTiming(delta)}
+                        className="h-7 px-2 rounded-md bg-[#0E1913] hover:bg-[#15281E] border border-[#D4AF37]/25 font-mono text-[10px] font-semibold text-zinc-200 tabular-nums whitespace-nowrap shrink-0"
+                      >
+                        {delta > 0 ? `+${delta}ms` : `${delta}ms`}
+                      </button>
+                    ))}
+
+                    <div className="inline-flex items-center gap-1">
+                      <input
+                        type="number"
+                        step={10}
+                        min={-10000}
+                        max={10000}
+                        value={customShiftMs}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          if (!Number.isNaN(v)) setCustomShiftMs(v);
+                        }}
+                        aria-label="Custom shift milliseconds"
+                        className="w-16 h-7 px-1.5 rounded-md bg-[#09140E] border border-[#D4AF37]/30 font-mono text-[10px] text-[#F5C451] text-right tabular-nums focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleLiveNudgeTiming(customShiftMs)}
+                        className="h-7 px-2 rounded-md bg-[#059669]/30 hover:bg-[#059669]/50 border border-[#10B981]/45 text-[10px] font-semibold text-emerald-200 whitespace-nowrap shrink-0"
+                      >
+                        Shift ms
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
         </div>
       )}
     </div>

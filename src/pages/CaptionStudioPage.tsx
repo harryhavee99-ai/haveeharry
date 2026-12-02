@@ -1052,6 +1052,19 @@ export function CaptionStudioPage({
                 maxHeightClass="max-h-[430px]"
                 chromaPreviewColor={chromaPreviewEnabled ? chromaColor : null}
                 onQuickRenderH264Preview={handleSaveAndRenderSameQuality}
+                enableLiveCaptionAdjust={true}
+                onCaptionPositionChange={(horizontalOffset, verticalOffset, position) => {
+                  setStyle((prev) => ({
+                    ...prev,
+                    horizontalOffset,
+                    verticalOffset,
+                    position,
+                  }));
+                }}
+                onSegmentsChange={(nextSegments) => {
+                  setEditedSegments(nextSegments);
+                }}
+                onResyncAudio={handleResyncWithVoiceover}
               />
             </div>
 
@@ -2588,22 +2601,69 @@ export function CaptionStudioPage({
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    const formatted = smartFormatAndSplitClientSegments(baseSegments, 5);
-                    setEditedSegments(formatted);
-                    setFeedback(
-                      `Smart Formatted & Split into ${formatted.length} punchy 3–5 word phrases with auto-capitalization & punctuation.`
-                    );
-                    setTimeout(() => setFeedback(null), 3200);
-                  }}
-                  disabled={baseSegments.length === 0}
-                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#059669]/22 hover:bg-[#059669]/35 border border-[#10B981]/45 text-xs font-semibold text-emerald-200 disabled:opacity-40"
-                >
-                  <Wand2 className="w-3.5 h-3.5 text-[#F5C451]" />
-                  Smart Format &amp; Split (3–5 Words)
-                </button>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (baseSegments.length === 0) return;
+                      const clipStart = sourceClip.startTime;
+                      const clipEnd = sourceClip.endTime;
+                      const clipDur = Math.max(0.5, clipEnd - clipStart);
+                      const sorted = [...baseSegments].sort((a, b) => a.start - b.start);
+                      const weights = sorted.map((s) => {
+                        const clean = (s.text || '').trim();
+                        const wCount = clean.split(/\s+/).filter(Boolean).length;
+                        return Math.max(0.8, wCount * 0.9 + clean.length * 0.12);
+                      });
+                      const totalWeight = weights.reduce((a, b) => a + b, 0);
+                      let cursor = clipStart;
+                      const calibrated = sorted.map((seg, i) => {
+                        const slot = (weights[i] / totalWeight) * clipDur;
+                        const sStart = Number(cursor.toFixed(3));
+                        const sEnd = Number(
+                          (i === sorted.length - 1 ? clipEnd : Math.min(clipEnd, cursor + slot)).toFixed(3)
+                        );
+                        cursor += slot;
+                        return rebuildWordTimings(
+                          {
+                            ...seg,
+                            start: sStart,
+                            end: Math.max(sStart + 0.22, sEnd),
+                          },
+                          seg.text
+                        );
+                      });
+                      setEditedSegments(calibrated);
+                      setFeedback(
+                        `Auto-fixed stretched/compressed timestamps across full ${clipDur.toFixed(1)}s clip duration.`
+                      );
+                      setTimeout(() => setFeedback(null), 3200);
+                    }}
+                    disabled={baseSegments.length === 0}
+                    title="Elastically redistribute compressed or stretched caption timestamps across the full clip duration"
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#0E1913] hover:bg-[#14241B] border border-[#D4AF37]/35 text-xs font-semibold text-[#FEF3C7] disabled:opacity-40"
+                  >
+                    <AudioWaveform className="w-3.5 h-3.5 text-[#10B981]" />
+                    Auto-Fix Stretched / Compressed Timestamps
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const formatted = smartFormatAndSplitClientSegments(baseSegments, 5);
+                      setEditedSegments(formatted);
+                      setFeedback(
+                        `Smart Formatted & Split into ${formatted.length} punchy 3–5 word phrases with auto-capitalization & punctuation.`
+                      );
+                      setTimeout(() => setFeedback(null), 3200);
+                    }}
+                    disabled={baseSegments.length === 0}
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#059669]/22 hover:bg-[#059669]/35 border border-[#10B981]/45 text-xs font-semibold text-emerald-200 disabled:opacity-40"
+                  >
+                    <Wand2 className="w-3.5 h-3.5 text-[#F5C451]" />
+                    Smart Format &amp; Split (3–5 Words)
+                  </button>
+                </div>
               </div>
 
               {/* Manual "+ Add Caption Line at Custom Timestamp" Bar */}
