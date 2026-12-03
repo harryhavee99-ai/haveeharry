@@ -4,6 +4,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import type { MusicTrack } from '../shared/types.ts';
 import { MUSIC_DIR } from './store.ts';
+import { FFMPEG_BIN } from './binaries.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -127,7 +128,7 @@ async function synthesizeTrack(spec: TrackSpec): Promise<string | null> {
 
   const promise = (async () => {
     try {
-      await execFileAsync('ffmpeg', [
+      await execFileAsync(FFMPEG_BIN, [
         '-y',
         '-f',
         'lavfi',
@@ -164,7 +165,7 @@ async function synthesizeSfx(spec: SfxSpec): Promise<string | null> {
 
   const promise = (async () => {
     try {
-      await execFileAsync('ffmpeg', [
+      await execFileAsync(FFMPEG_BIN, [
         '-y',
         '-f',
         'lavfi',

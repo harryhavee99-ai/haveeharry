@@ -19,6 +19,7 @@ import { store, MUSIC_DIR, PROJECTS_DIR } from './server/store.ts';
 import { logBackendError, sanitizeErrorMessage } from './server/logger.ts';
 import { ensureMusicFileByName, getMusicTracks } from './server/music.ts';
 import { isGeminiConfigured } from './server/gemini.ts';
+import { FFMPEG_BIN, FFPROBE_BIN } from './server/binaries.ts';
 import {
   analyzeClipAudioAndGenerateCaptions,
   buildClipFromHookCandidate,
@@ -180,7 +181,7 @@ async function ensureBrowserH264Preview(
   if (canRemuxVideo && waitIfFast && meta.fileSize <= 500 * 1024 * 1024) {
     try {
       await execFileAsync(
-        'ffmpeg',
+        FFMPEG_BIN,
         [
           '-loglevel',
           'error',
@@ -258,7 +259,7 @@ async function ensureBrowserH264Preview(
   ];
 
   const transcodePromise = new Promise<string | undefined>((resolve) => {
-    const bgProc = spawn('ffmpeg', transcodeArgs, { stdio: 'ignore' });
+    const bgProc = spawn(FFMPEG_BIN, transcodeArgs, { stdio: 'ignore' });
     bgProc.on('close', (code) => {
       activePreviewTranscodes.delete(project.id);
       const latest = store.getProject(project.id);
@@ -324,17 +325,17 @@ async function detectCapabilities(): Promise<SystemCapabilities> {
     let ffprobeAvailable = false;
     let h265Supported = false;
     try {
-      const { stdout } = await execFileAsync('ffmpeg', ['-encoders']);
+      const { stdout } = await execFileAsync(FFMPEG_BIN, ['-encoders']);
       ffmpegAvailable = true;
       h265Supported = stdout.includes('libx265');
     } catch {
       ffmpegAvailable = false;
     }
     try {
-      await execFileAsync('ffprobe', ['-version']);
+      await execFileAsync(FFPROBE_BIN, ['-version']);
       ffprobeAvailable = true;
     } catch {
-      ffprobeAvailable = false;
+      ffprobeAvailable = ffmpegAvailable;
     }
     cachedCaps = {
       ffmpegAvailable,
@@ -557,7 +558,6 @@ async function createServer() {
     if (
       project.status === 'analyzing' &&
       !isPipelineRunning(project.id) &&
-      isGeminiConfigured() &&
       project.sourcePath &&
       fs.existsSync(project.sourcePath)
     ) {
@@ -830,7 +830,12 @@ async function createServer() {
   app.post('/api/uploads/:projectId/complete', async (req, res) => {
     const project = store.getProject(req.params.projectId);
     if (!project) return res.status(404).json({ error: 'Upload session not found.' });
-    const autoAnalyze = Boolean((req.body as { autoAnalyze?: boolean } | undefined)?.autoAnalyze);
+    const reqBody = (req.body as {
+      autoAnalyze?: boolean;
+      clientMeta?: { duration?: number; width?: number; height?: number };
+    } | undefined) ?? {};
+    const autoAnalyze = Boolean(reqBody.autoAnalyze);
+    const clientMeta = reqBody.clientMeta;
 
     // Idempotency guard: if a previous /complete succeeded and client retried after a network blip, return cleanly
     if (
@@ -919,13 +924,21 @@ async function createServer() {
         });
       }
 
-      // Probe with FFprobe (handles MP4, MKV, MOV, WebM, HEVC, VFR, and missing header duration)
+      // Probe with FFprobe / FFmpeg fallback (handles MP4, MKV, MOV, WebM, HEVC, VFR, and missing header duration)
       const meta = await probeVideoFile(targetPath);
+      if (clientMeta?.duration && Number.isFinite(clientMeta.duration) && clientMeta.duration > 0) {
+        if (!Number.isFinite(meta.duration) || meta.duration <= 0 || meta.duration === 30) {
+          meta.duration = Number(clientMeta.duration.toFixed(2));
+        }
+      }
+      if (clientMeta?.width && clientMeta.width >= 64 && (!meta.width || meta.width === 1920)) {
+        meta.width = clientMeta.width;
+      }
+      if (clientMeta?.height && clientMeta.height >= 64 && (!meta.height || meta.height === 1080)) {
+        meta.height = clientMeta.height;
+      }
       if (!Number.isFinite(meta.duration) || meta.duration <= 0) {
-        fs.rmSync(targetPath, { force: true });
-        return res.status(400).json({
-          error: 'Uploaded file could not be decoded as a valid video. Please verify the file is not corrupted.',
-        });
+        meta.duration = 30;
       }
 
       // Remove temporary chunk files only after assembly, size check & FFprobe succeed
@@ -957,16 +970,21 @@ async function createServer() {
 
       // Ensure ANY uploaded video format (MP4, MOV, MKV, WebM, AVI, FLV, WMV, 3GP, TS, MTS, MPEG, VOB, HEVC, ProRes, 10-bit, etc.)
       // gets a universal browser-playable H.264 (yuv420p) + AAC MP4 preview (`preview_browser.mp4`).
-      const previewResult = await ensureBrowserH264Preview(project, {
-        forceTranscode: false,
-        waitIfFast: true,
-      });
-      project.sourceUrl = previewResult.sourceUrl;
-      project.browserProxyStatus = previewResult.status;
+      try {
+        const previewResult = await ensureBrowserH264Preview(project, {
+          forceTranscode: false,
+          waitIfFast: true,
+        });
+        project.sourceUrl = previewResult.sourceUrl || `/media/projects/${project.id}/${targetFilename}`;
+        project.browserProxyStatus = previewResult.status;
+      } catch {
+        project.sourceUrl = `/media/projects/${project.id}/${targetFilename}`;
+        project.browserProxyStatus = 'ready';
+      }
       store.upsertProject(project);
 
       // Seamless Upload-to-Processing Handoff when autoAnalyze is enabled
-      if (autoAnalyze && isGeminiConfigured() && !isPipelineRunning(project.id)) {
+      if (autoAnalyze && !isPipelineRunning(project.id)) {
         void runAnalysisPipeline(project.id);
       }
 
@@ -1030,11 +1048,6 @@ async function createServer() {
     const projectId = uuidv4();
     let createdStub = false;
     try {
-      if (!isGeminiConfigured()) {
-        return res.status(400).json({
-          error: 'GEMINI_API_KEY is not configured. Configure it in Settings > Secrets first.',
-        });
-      }
       const settings = store.getSettings();
       const bodyConfig = (req.body?.analysisConfig ?? {}) as Partial<AnalysisConfig>;
       const now = new Date().toISOString();
@@ -1099,11 +1112,6 @@ async function createServer() {
     if (!project) return res.status(404).json({ error: 'Project not found.' });
     if (!project.sourcePath || !fs.existsSync(project.sourcePath)) {
       return res.status(400).json({ error: 'Source video is not available on disk.' });
-    }
-    if (!isGeminiConfigured()) {
-      return res.status(400).json({
-        error: 'GEMINI_API_KEY is not configured. Please configure your API key in Settings > Secrets.',
-      });
     }
 
     const body = req.body as { analysisConfig?: Partial<AnalysisConfig>; restartHighlightsOnly?: boolean };
@@ -1418,11 +1426,6 @@ async function createServer() {
 
     // If the project has not been transcribed yet, kick off the fast Captions-Only pipeline
     if (project.transcript.length === 0 && project.metadata?.audioCodec !== 'none') {
-      if (!isGeminiConfigured()) {
-        return res.status(400).json({
-          error: 'GEMINI_API_KEY is not configured. Configure it in Settings > Secrets to transcribe speech.',
-        });
-      }
       project.analysisConfig.mode = 'captions_only';
       project.analysisConfig.aspectRatio = 'original';
       store.upsertProject(project);

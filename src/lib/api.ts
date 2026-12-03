@@ -739,19 +739,67 @@ export interface UploadProgressInfo {
   retryNotice?: string;
 }
 
-export const UPLOAD_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB high-speed proxy-safe chunks
-export const UPLOAD_PARALLEL_STREAMS = 3; // 3 concurrent upload streams for 3x-5x faster throughput
+export const UPLOAD_CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB proxy-safe chunks for universal shared-link reliability
+export const UPLOAD_PARALLEL_STREAMS = 2; // 2 concurrent streams prevent uplink saturation on slower residential/mobile connections
 
 export function getAdaptiveChunkSize(fileSize: number): number {
-  if (fileSize <= 80 * 1024 * 1024) {
-    return 2 * 1024 * 1024; // 2 MB chunks for fast progress and reliable proxy traversal on short/medium videos
+  if (fileSize <= 50 * 1024 * 1024) {
+    return 1 * 1024 * 1024; // 1 MB chunks for fast progress and zero proxy issues on smaller files
   }
-  return UPLOAD_CHUNK_SIZE; // 4 MB chunks for large multi-hundred-MB / multi-GB files
+  if (fileSize <= 500 * 1024 * 1024) {
+    return 2 * 1024 * 1024; // 2 MB chunks for standard videos
+  }
+  return 4 * 1024 * 1024; // 4 MB chunks for multi-GB videos
+}
+
+function probeVideoFileInBrowser(
+  file: File
+): Promise<{ duration?: number; width?: number; height?: number }> {
+  if (typeof document === 'undefined' || typeof URL === 'undefined') {
+    return Promise.resolve({});
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const video = document.createElement('video');
+    video.preload = 'metadata';
+    video.muted = true;
+    const objectUrl = URL.createObjectURL(file);
+
+    const finish = (meta: { duration?: number; width?: number; height?: number }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        video.removeAttribute('src');
+        video.load();
+      } catch {
+        // ignore
+      }
+      try {
+        URL.revokeObjectURL(objectUrl);
+      } catch {
+        // ignore
+      }
+      resolve(meta);
+    };
+
+    const timer = setTimeout(() => finish({}), 6000);
+
+    video.onloadedmetadata = () => {
+      const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : undefined;
+      const width = video.videoWidth >= 64 ? video.videoWidth : undefined;
+      const height = video.videoHeight >= 64 ? video.videoHeight : undefined;
+      finish({ duration, width, height });
+    };
+
+    video.onerror = () => finish({});
+    video.src = objectUrl;
+  });
 }
 
 /**
  * High-speed parallel resumable chunked uploader capable of streaming multi-GB / 5-hour videos
- * with 3 concurrent streams, pause, resume, offline recovery, automatic per-chunk retry,
+ * with concurrent streams, pause, resume, offline recovery, automatic per-chunk retry,
  * server-verified disk status sync, automatic server-restart recovery, and live speed/ETA telemetry.
  */
 export function createResumableUploader(params: {
@@ -764,6 +812,7 @@ export function createResumableUploader(params: {
   const CHUNK_SIZE = getAdaptiveChunkSize(file.size);
   const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
   const parallelStreams = Math.min(UPLOAD_PARALLEL_STREAMS, totalChunks);
+  const clientMetaPromise = probeVideoFileInBrowser(file);
 
   let uploadId: string | null = null;
   let projectId: string | null = null;
@@ -1093,7 +1142,7 @@ export function createResumableUploader(params: {
           const ct = res.contentType;
 
           if (res.status < 200 || res.status >= 300) {
-            if (res.status === 404 && sessionRecoveries < 2) {
+            if (res.status === 404 && sessionRecoveries < 4) {
               return 'reset_session';
             }
             const apiErr = classifyResponseError(
@@ -1285,6 +1334,7 @@ export function createResumableUploader(params: {
         }
 
         emit('assembling');
+        const clientMeta = await clientMetaPromise.catch(() => ({}));
         try {
           completed = await retryJsonCall(
             'Finalizing video',
@@ -1292,7 +1342,7 @@ export function createResumableUploader(params: {
               requestJson<ProjectRecord>(`/api/uploads/${projectId}/complete`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ autoAnalyze }),
+                body: JSON.stringify({ autoAnalyze, clientMeta }),
               }),
             6
           );
@@ -1329,6 +1379,18 @@ export function createResumableUploader(params: {
             }
             uploadedChunkSet.add(err.missingChunk);
             continue;
+          }
+          if (err instanceof ApiResponseError && err.code === 'not_found' && sessionRecoveries < 4) {
+            sessionRecoveries++;
+            projectId = null;
+            uploadId = null;
+            nextChunk = 0;
+            uploadedBytes = 0;
+            uploadedChunkSet.clear();
+            emit('uploading', undefined, 'Re-syncing upload session with server...');
+            await waitForServerReady();
+            await initSession();
+            return runLoop();
           }
           throw err;
         }

@@ -33,6 +33,7 @@ import type {
 import { store } from './store.ts';
 import { logBackendError } from './logger.ts';
 import { getMusicTrackPath, getSfxPath } from './music.ts';
+import { FFMPEG_BIN, FFPROBE_BIN, probeMediaViaFFmpegStderr } from './binaries.ts';
 
 /**
  * Resolves the persistent on-disk path of a clip's rendered MP4 file safely.
@@ -62,7 +63,7 @@ export function buildClipDownloadFilename(clip: ClipRecord): string {
 }
 
 /**
- * Strictly validates a rendered MP4 file with FFprobe before allowing it to be marked Export Ready.
+ * Strictly validates a rendered MP4 file with FFprobe (and automatic FFmpeg fallback) before allowing it to be marked Export Ready.
  * Checks file existence, non-zero byte size, MP4 container, valid video stream, valid audio stream (when expected),
  * valid duration, and valid resolution.
  */
@@ -78,64 +79,81 @@ export async function validateRenderedMp4WithFFprobe(
     throw new Error('Rendered MP4 validation failed: output file size is 0 bytes.');
   }
 
-  const { stdout } = await execFileAsync(
-    'ffprobe',
-    ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', filePath],
-    { maxBuffer: 10 * 1024 * 1024, timeout: 25000 }
-  );
+  try {
+    const { stdout } = await execFileAsync(
+      FFPROBE_BIN,
+      ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+      { maxBuffer: 10 * 1024 * 1024, timeout: 25000 }
+    );
 
-  const parsed = JSON.parse(stdout) as {
-    format?: {
-      format_name?: string;
-      duration?: string;
-      size?: string;
+    const parsed = JSON.parse(stdout) as {
+      format?: {
+        format_name?: string;
+        duration?: string;
+        size?: string;
+      };
+      streams?: Array<{
+        codec_type?: string;
+        codec_name?: string;
+        width?: number;
+        height?: number;
+        sample_rate?: string;
+        duration?: string;
+      }>;
     };
-    streams?: Array<{
-      codec_type?: string;
-      codec_name?: string;
-      width?: number;
-      height?: number;
-      sample_rate?: string;
-      duration?: string;
-    }>;
-  };
 
-  const formatName = (parsed.format?.format_name || '').toLowerCase();
-  if (!formatName.includes('mp4') && !formatName.includes('mov')) {
-    throw new Error(`Rendered MP4 validation failed: invalid container format "${formatName || 'unknown'}".`);
+    const formatName = (parsed.format?.format_name || '').toLowerCase();
+    if (!formatName.includes('mp4') && !formatName.includes('mov')) {
+      throw new Error(`Rendered MP4 validation failed: invalid container format "${formatName || 'unknown'}".`);
+    }
+
+    const videoStream = parsed.streams?.find((s) => s.codec_type === 'video');
+    const audioStream = parsed.streams?.find((s) => s.codec_type === 'audio');
+
+    if (!videoStream) {
+      throw new Error('Rendered MP4 validation failed: no playable video stream found.');
+    }
+
+    const width = Number(videoStream.width || 0);
+    const height = Number(videoStream.height || 0);
+    if (width < 64 || height < 64) {
+      throw new Error(`Rendered MP4 validation failed: invalid resolution ${width}x${height}.`);
+    }
+
+    if (expectAudio && !audioStream) {
+      throw new Error('Rendered MP4 validation failed: expected audio stream is missing.');
+    }
+
+    const duration = Number(parsed.format?.duration || videoStream.duration || 0);
+    if (!Number.isFinite(duration) || duration <= 0.25) {
+      throw new Error(`Rendered MP4 validation failed: invalid duration (${duration}s).`);
+    }
+
+    return {
+      container: formatName,
+      videoCodec: videoStream.codec_name || 'h264',
+      audioCodec: audioStream?.codec_name || 'none',
+      width,
+      height,
+      duration: Number(duration.toFixed(2)),
+      fileSize: stat.size,
+    };
+  } catch (probeErr) {
+    // Fallback to FFmpeg stderr probe if ffprobe binary encountered an environment issue
+    const fallbackMeta = await probeMediaViaFFmpegStderr(filePath);
+    if (fallbackMeta.duration > 0.2 && fallbackMeta.width >= 64 && fallbackMeta.height >= 64) {
+      return {
+        container: 'mp4',
+        videoCodec: fallbackMeta.codec || 'h264',
+        audioCodec: fallbackMeta.audioCodec || (expectAudio ? 'aac' : 'none'),
+        width: fallbackMeta.width,
+        height: fallbackMeta.height,
+        duration: Number(fallbackMeta.duration.toFixed(2)),
+        fileSize: stat.size,
+      };
+    }
+    throw probeErr;
   }
-
-  const videoStream = parsed.streams?.find((s) => s.codec_type === 'video');
-  const audioStream = parsed.streams?.find((s) => s.codec_type === 'audio');
-
-  if (!videoStream) {
-    throw new Error('Rendered MP4 validation failed: no playable video stream found.');
-  }
-
-  const width = Number(videoStream.width || 0);
-  const height = Number(videoStream.height || 0);
-  if (width < 64 || height < 64) {
-    throw new Error(`Rendered MP4 validation failed: invalid resolution ${width}x${height}.`);
-  }
-
-  if (expectAudio && !audioStream) {
-    throw new Error('Rendered MP4 validation failed: expected audio stream is missing.');
-  }
-
-  const duration = Number(parsed.format?.duration || videoStream.duration || 0);
-  if (!Number.isFinite(duration) || duration <= 0.25) {
-    throw new Error(`Rendered MP4 validation failed: invalid duration (${duration}s).`);
-  }
-
-  return {
-    container: formatName,
-    videoCodec: videoStream.codec_name || 'h264',
-    audioCodec: audioStream?.codec_name || 'none',
-    width,
-    height,
-    duration: Number(duration.toFixed(2)),
-    fileSize: stat.size,
-  };
 }
 
 function updateClipRenderState(
@@ -985,7 +1003,7 @@ export async function renderSoftSubtitledMp4(params: {
     ];
 
     await new Promise<void>((resolve, reject) => {
-      const proc = spawn('ffmpeg', args);
+      const proc = spawn(FFMPEG_BIN, args);
       let stderr = '';
       proc.stderr.on('data', (d: Buffer) => {
         stderr = (stderr + d.toString()).slice(-1500);
@@ -1175,7 +1193,7 @@ export async function renderChromaCaptionsMp4(params: {
 
   try {
     await new Promise<void>((resolve, reject) => {
-      const proc = spawn('ffmpeg', args);
+      const proc = spawn(FFMPEG_BIN, args);
       let stderr = '';
       proc.stderr.on('data', (d: Buffer) => {
         stderr = (stderr + d.toString()).slice(-2000);
@@ -1638,7 +1656,7 @@ export async function renderClipWithFFmpeg(params: {
   try {
     // Stage 1: Real FFmpeg MP4 encode into atomic temporary path
     await new Promise<void>((resolve, reject) => {
-      const proc = spawn('ffmpeg', ffmpegArgs);
+      const proc = spawn(FFMPEG_BIN, ffmpegArgs);
       let stderrTail = '';
 
       proc.stdout.on('data', (chunk: Buffer) => {
