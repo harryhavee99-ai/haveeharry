@@ -25,6 +25,7 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import type {
+  AspectRatio,
   CaptionAlignment,
   CaptionAnimation,
   CaptionPosition,
@@ -293,12 +294,18 @@ export function CaptionStudioPage({
   const [importingTranscript, setImportingTranscript] = useState(false);
   const [renderingMp4, setRenderingMp4] = useState(false);
   const [downloadingMp4, setDownloadingMp4] = useState(false);
+  const [downloadRenderProgress, setDownloadRenderProgress] = useState<number | null>(null);
   const [downloadingSoftSub, setDownloadingSoftSub] = useState(false);
   const [downloadingChroma, setDownloadingChroma] = useState(false);
   const [downloadingSubtitleFormat, setDownloadingSubtitleFormat] = useState<'srt' | 'vtt' | 'ass' | null>(null);
   const [chromaColor, setChromaColor] = useState<'#00FF00' | '#00B140' | '#0047AB' | '#000000'>('#00FF00');
   const [chromaIncludeAudio, setChromaIncludeAudio] = useState(true);
   const [chromaPreviewEnabled, setChromaPreviewEnabled] = useState(false);
+  const [framingOverride, setFramingOverride] = useState<{
+    aspectRatio: AspectRatio;
+    backgroundBlur: boolean;
+    preserveOriginalVideo: boolean;
+  } | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -316,6 +323,7 @@ export function CaptionStudioPage({
     if (sourceClip) {
       setStyle({ ...sourceClip.captionStyle });
       setEditedSegments(sourceClip.customSegments ?? null);
+      setFramingOverride(null);
       setNewSegStartSec(0);
       setNewSegEndSec(Math.min(2.2, Math.max(0.5, sourceClip.duration)));
     }
@@ -541,9 +549,25 @@ export function CaptionStudioPage({
     ...sourceClip,
     captionStyle: style,
     customSegments: editedSegments ?? sourceClip.customSegments,
+    ...(framingOverride
+      ? {
+          preserveOriginalVideo: framingOverride.preserveOriginalVideo,
+          framing: {
+            ...sourceClip.framing,
+            aspectRatio: framingOverride.aspectRatio,
+          },
+          motionGraphics: {
+            ...sourceClip.motionGraphics,
+            backgroundBlur: framingOverride.backgroundBlur,
+          },
+        }
+      : {}),
   };
 
-  const isFullOriginal = Boolean(sourceClip.isFullVideoCaption || sourceClip.preserveOriginalVideo);
+  const isFullOriginal = Boolean(
+    previewClip.framing.aspectRatio === 'original' &&
+      (previewClip.isFullVideoCaption || previewClip.preserveOriginalVideo)
+  );
   const isLandscapePreview =
     isFullOriginal &&
     Boolean(project.metadata && project.metadata.width >= project.metadata.height);
@@ -561,11 +585,24 @@ export function CaptionStudioPage({
     !isRenderingNow && (sourceClip.renderStatus === 'export_ready' || sourceClip.renderedVideoUrl)
   );
 
+  const hasLocalUnsavedEdits = useMemo(() => {
+    const styleDiff = JSON.stringify(style) !== JSON.stringify(sourceClip.captionStyle);
+    const segDiff =
+      editedSegments !== null &&
+      JSON.stringify(editedSegments) !== JSON.stringify(sourceClip.customSegments ?? null);
+    return styleDiff || segDiff || framingOverride !== null;
+  }, [style, sourceClip.captionStyle, editedSegments, sourceClip.customSegments, framingOverride]);
+
+  const hasUnrenderedChanges = Boolean(
+    hasLocalUnsavedEdits || sourceClip.editingStatus === 'edited' || !isMp4Ready
+  );
+
   const handleSaveCurrent = async () => {
     setErrorMsg(null);
     setSaving(true);
     try {
       await onSaveClip(project.id, previewClip);
+      setFramingOverride(null);
       setFeedback('High-end caption style, animation & sync settings saved.');
       setTimeout(() => setFeedback(null), 2400);
     } catch (err) {
@@ -722,6 +759,7 @@ export function CaptionStudioPage({
     setRenderingMp4(true);
     try {
       await onSaveClip(project.id, previewClip);
+      setFramingOverride(null);
       await onExportClip(project.id, sourceClip.id, {
         resolution: isFullOriginal ? 'original' : '1080p',
         codec: 'h264',
@@ -746,12 +784,67 @@ export function CaptionStudioPage({
   const handleDownloadBurnedMp4 = async () => {
     setErrorMsg(null);
     setDownloadingMp4(true);
+    setDownloadRenderProgress(null);
     try {
-      await api.downloadClipMp4(project.id, sourceClip.id);
+      // If the user has ANY unsaved or unrendered caption changes (or if an MP4 hasn't been rendered yet),
+      // automatically save the latest caption state and render a fresh 1:1 MP4 before downloading!
+      if (hasUnrenderedChanges || isRenderingNow) {
+        setDownloadRenderProgress(5);
+        await onSaveClip(project.id, previewClip);
+        setFramingOverride(null);
+
+        if (!isRenderingNow) {
+          await onExportClip(project.id, sourceClip.id, {
+            resolution: isFullOriginal ? 'original' : '1080p',
+            codec: 'h264',
+            fps: isFullOriginal ? 'original' : 30,
+            quality: isFullOriginal ? 'master' : 'excellent',
+            embedCaptions: true,
+            includeMusic: !isFullOriginal,
+          });
+        }
+
+        // Wait for the fresh render to finish while displaying live progress
+        const startedAt = Date.now();
+        while (Date.now() - startedAt < 240_000) {
+          await new Promise((r) => setTimeout(r, 950));
+          const [freshProj, exportsList] = await Promise.all([
+            api.getProject(project.id),
+            api.getExports(project.id),
+          ]);
+          const freshClip = freshProj.clips.find((c) => c.id === sourceClip.id);
+          const job = exportsList.find((j) => j.clipId === sourceClip.id);
+          if (job && typeof job.progress === 'number') {
+            setDownloadRenderProgress(Math.max(8, Math.min(99, job.progress)));
+          }
+          if (freshClip?.renderStatus === 'failed' || job?.status === 'failed') {
+            throw new Error(
+              freshClip?.renderError || job?.error || 'Failed to render updated captions into MP4.'
+            );
+          }
+          if (
+            freshClip &&
+            freshClip.renderStatus === 'export_ready' &&
+            freshClip.editingStatus !== 'edited' &&
+            freshClip.renderedVideoUrl &&
+            (!job || job.status === 'completed')
+          ) {
+            break;
+          }
+        }
+      }
+
+      setDownloadRenderProgress(100);
+      const res = await api.downloadClipMp4(project.id, sourceClip.id);
+      setFeedback(
+        `Downloaded 1:1 Preview-Matched Captioned MP4 (${res.filename}, ${formatBytes(res.fileSize)}).`
+      );
+      setTimeout(() => setFeedback(null), 3500);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'MP4 download failed.');
     } finally {
       setDownloadingMp4(false);
+      setDownloadRenderProgress(null);
     }
   };
 
@@ -1053,6 +1146,13 @@ export function CaptionStudioPage({
                 chromaPreviewColor={chromaPreviewEnabled ? chromaColor : null}
                 onQuickRenderH264Preview={handleSaveAndRenderSameQuality}
                 enableLiveCaptionAdjust={true}
+                onAspectRatioChange={(nextAspectRatio, fitMode) => {
+                  setFramingOverride({
+                    aspectRatio: nextAspectRatio,
+                    backgroundBlur: fitMode === 'contain',
+                    preserveOriginalVideo: nextAspectRatio === 'original',
+                  });
+                }}
                 onCaptionPositionChange={(horizontalOffset, verticalOffset, position) => {
                   setStyle((prev) => ({
                     ...prev,
@@ -1096,12 +1196,14 @@ export function CaptionStudioPage({
             <div className="flex items-center justify-between gap-2">
               <div>
                 <h2 className="font-display text-xs sm:text-sm font-semibold text-white">
-                  Export &amp; Download Captioned Video
+                  Export &amp; Download Captioned Video (1:1 Preview Match)
                 </h2>
                 <p className="text-[11px] text-zinc-400">
-                  {isFullOriginal
-                    ? 'Exact original resolution, FPS & audio — zero video alterations.'
-                    : 'Burns your high-end animated captions into a verified MP4.'}
+                  {hasUnrenderedChanges
+                    ? 'Caption changes detected — clicking Download will automatically render your exact live preview captions into the MP4.'
+                    : isFullOriginal
+                      ? 'Exact original resolution, FPS & audio — 1:1 preview-matched captions.'
+                      : 'Burns your exact live preview captions, font & positions into a verified MP4.'}
                 </p>
               </div>
             </div>
@@ -1111,7 +1213,7 @@ export function CaptionStudioPage({
                 <div className="flex items-center justify-between text-xs">
                   <span className="inline-flex items-center gap-1.5 text-[#F5C451] font-medium truncate">
                     <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                    {latestJob?.stageDetail || sourceClip.renderStageDetail || 'Rendering same-quality MP4...'}
+                    {latestJob?.stageDetail || sourceClip.renderStageDetail || 'Rendering 1:1 captioned MP4...'}
                   </span>
                   <span className="font-mono text-white tabular-nums">{latestJob?.progress ?? 12}%</span>
                 </div>
@@ -1125,27 +1227,29 @@ export function CaptionStudioPage({
             )}
 
             <div className="space-y-2">
-              {isMp4Ready && (
-                <button
-                  onClick={() => void handleDownloadBurnedMp4()}
-                  disabled={downloadingMp4}
-                  className="w-full studio-btn-gold h-9 px-3.5 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
-                >
-                  {downloadingMp4 ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Download className="w-3.5 h-3.5" />
-                  )}
-                  {downloadingMp4
-                    ? 'Downloading Captioned MP4...'
+              <button
+                onClick={() => void handleDownloadBurnedMp4()}
+                disabled={downloadingMp4}
+                className="w-full studio-btn-gold h-9 px-3.5 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
+              >
+                {downloadingMp4 ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Download className="w-3.5 h-3.5" />
+                )}
+                {downloadingMp4
+                  ? downloadRenderProgress !== null && downloadRenderProgress < 100
+                    ? `Rendering Exact 1:1 Preview Captions (${downloadRenderProgress}%)...`
+                    : 'Downloading Captioned MP4...'
+                  : hasUnrenderedChanges
+                    ? 'Render & Download 1:1 Captioned MP4'
                     : `Download Captioned MP4 (${sourceClip.renderedResolution || 'Original'}${sourceClip.renderedFileSize ? ` · ${formatBytes(sourceClip.renderedFileSize)}` : ''})`}
-                </button>
-              )}
+              </button>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <button
                   onClick={() => void handleSaveAndRenderSameQuality()}
-                  disabled={isRenderingNow}
+                  disabled={isRenderingNow || downloadingMp4}
                   className="studio-btn-primary h-9 px-3 rounded-lg text-xs font-semibold text-white inline-flex items-center justify-center gap-1.5 disabled:opacity-45"
                 >
                   {isRenderingNow ? (

@@ -244,12 +244,135 @@ function formatVttTime(seconds: number): string {
   return formatSrtTime(seconds).replace(',', '.');
 }
 
+const FONTS_DIR = path.join(process.cwd(), 'data', 'fonts');
+const SYSTEM_LINUX_FONTS = new Set<string>([
+  'DejaVu Sans',
+  'Liberation Sans',
+  'Liberation Sans Narrow',
+  'Liberation Serif',
+  'JetBrains Mono',
+  'Noto Sans',
+  'Noto Nastaliq Urdu',
+  'Noto Sans Arabic',
+]);
+const cachedFontReady = new Map<string, boolean>();
+
+function getFontSlug(fontFamily: string): string {
+  return (fontFamily || 'default')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function isFontCachedOnDisk(fontFamily: string): boolean {
+  if (!fontFamily || SYSTEM_LINUX_FONTS.has(fontFamily)) return true;
+  if (cachedFontReady.get(fontFamily)) return true;
+  try {
+    const marker = path.join(FONTS_DIR, `${getFontSlug(fontFamily)}.ready.json`);
+    if (fs.existsSync(marker)) {
+      cachedFontReady.set(fontFamily, true);
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+/**
+ * Downloads and caches the real TrueType (.ttf) files from Google Fonts into data/fonts/
+ * so FFmpeg's libass (`fontsdir`) renders the exact same font family shown in the browser preview.
+ */
+export async function ensureCaptionFontCached(fontFamily: string): Promise<boolean> {
+  const cleanFamily = (fontFamily || 'Plus Jakarta Sans').trim();
+  if (isFontCachedOnDisk(cleanFamily)) return true;
+
+  try {
+    fs.mkdirSync(FONTS_DIR, { recursive: true });
+    const slug = getFontSlug(cleanFamily);
+    const markerPath = path.join(FONTS_DIR, `${slug}.ready.json`);
+
+    const candidateUrls = [
+      `https://fonts.googleapis.com/css2?family=${encodeURIComponent(cleanFamily)}:ital,wght@0,400;0,600;0,700;0,800;0,900;1,400;1,700&display=swap`,
+      `https://fonts.googleapis.com/css2?family=${encodeURIComponent(cleanFamily)}:wght@400;600;700;800;900&display=swap`,
+      `https://fonts.googleapis.com/css2?family=${encodeURIComponent(cleanFamily)}:wght@400;700&display=swap`,
+      `https://fonts.googleapis.com/css2?family=${encodeURIComponent(cleanFamily)}&display=swap`,
+    ];
+
+    let cssText = '';
+    for (const cssUrl of candidateUrls) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 6000);
+      try {
+        const res = await fetch(cssUrl, { signal: ctrl.signal });
+        if (res.ok) {
+          const text = await res.text();
+          if (text.includes('.ttf')) {
+            cssText = text;
+            break;
+          }
+        }
+      } catch {
+        // try next URL variant
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    if (!cssText) return false;
+
+    const ttfUrls = Array.from(
+      new Set([...cssText.matchAll(/url\((https:\/\/[^)]+\.ttf)\)/g)].map((m) => m[1]))
+    );
+    if (ttfUrls.length === 0) return false;
+
+    let savedCount = 0;
+    await Promise.all(
+      ttfUrls.slice(0, 8).map(async (ttfUrl, idx) => {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 8000);
+        try {
+          const res = await fetch(ttfUrl, { signal: ctrl.signal });
+          if (!res.ok) return;
+          const buf = Buffer.from(await res.arrayBuffer());
+          if (buf.length > 1024) {
+            const fileOut = path.join(FONTS_DIR, `${slug}_${idx}.ttf`);
+            fs.writeFileSync(fileOut, buf);
+            savedCount++;
+          }
+        } catch {
+          // ignore single weight failure
+        } finally {
+          clearTimeout(timer);
+        }
+      })
+    );
+
+    if (savedCount > 0) {
+      fs.writeFileSync(
+        markerPath,
+        JSON.stringify({ fontFamily: cleanFamily, files: savedCount, cachedAt: new Date().toISOString() }),
+        'utf-8'
+      );
+      cachedFontReady.set(cleanFamily, true);
+      return true;
+    }
+  } catch {
+    // fallback to system Linux font
+  }
+  return false;
+}
+
 function mapFontForLinuxAss(fontFamily: string, sampleText: string): string {
   if (/[\u0600-\u06FF]/.test(sampleText)) {
     return fontFamily.includes('Urdu') ? 'Noto Nastaliq Urdu' : 'Noto Sans Arabic';
   }
   if (/[\u0900-\u097F]/.test(sampleText)) {
     return 'Noto Sans';
+  }
+  if (isFontCachedOnDisk(fontFamily)) {
+    return fontFamily;
   }
   const map: Record<string, string> = {
     'Plus Jakarta Sans': 'DejaVu Sans',
@@ -351,10 +474,37 @@ function formatWordCase(raw: string, style: CaptionStyleConfig): string {
   return raw;
 }
 
+function hexToAssBgrOnly(hex: string): string {
+  const clean = (hex || '#FFFFFF').replace('#', '').trim();
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean.padEnd(6, '0').slice(0, 6);
+  const r = full.slice(0, 2).toUpperCase();
+  const g = full.slice(2, 4).toUpperCase();
+  const b = full.slice(4, 6).toUpperCase();
+  return `&H${b}${g}${r}&`;
+}
+
+function opacityToAssAlphaHex(opacity = 1): string {
+  const byte = Math.round((1 - Math.max(0, Math.min(1, opacity))) * 255)
+    .toString(16)
+    .padStart(2, '0')
+    .toUpperCase();
+  return `&H${byte}&`;
+}
+
 /**
- * Generates an Advanced SubStation Alpha (.ass) subtitle file with synchronized word-level highlighting
- * and 12 studio animations (including Waving Flow, Bounce, Typewriter, Shake, Neon Pulse, Flip, Karaoke, Pop, Glow)
- * matching the clip's caption preset and customizations.
+ * Generates an Advanced SubStation Alpha (.ass) subtitle file with 1:1 WYSIWYG parity to ClipPreviewPlayer.tsx:
+ * - True Google Font rendering via cached .ttf files in `fontsdir`
+ * - Multi-layer composition:
+ *     Layer 0 (`Style: BoxBg`, BorderStyle 3): semi-transparent caption backdrop box when `backgroundOpacity > 0.03`
+ *     Layer 1 (`Style: Default`, BorderStyle 1): active-word colored background pill when `activeWordBgOpacity > 0.04`
+ *     Layer 2 (`Style: Default`, BorderStyle 1): crisp stroked & shadowed text + active word highlight & 12 animations
+ * - Exact `(posX, posY)` pixel coordinates matching on-screen dragged `horizontalOffset` and `verticalOffset`.
  */
 export function generateAssSubtitles(
   project: ProjectRecord,
@@ -367,11 +517,11 @@ export function generateAssSubtitles(
   const allText = segments.map((s) => s.text).join(' ');
   const assFont = mapFontForLinuxAss(style.fontFamily, allText);
 
-  // Orientation-aware studio font scaling (balanced for both 16:9 widescreen & 9:16 portrait across 720p/1080p/4K)
+  // Orientation-aware studio font scaling (1:1 match with ClipPreviewPlayer.tsx wysiwygMetrics)
   const isLandscape = outWidth > outHeight;
   const scaleFactor = Math.min(outWidth, outHeight) / 720;
   const orientationMultiplier = isLandscape ? 1.02 : 1.18;
-  const assFontSize = Math.max(20, Math.round(style.fontSize * scaleFactor * orientationMultiplier));
+  const assFontSize = Math.max(18, Math.round(style.fontSize * scaleFactor * orientationMultiplier));
 
   // ASS alignment: 1-3 bottom, 4-6 middle, 7-9 top
   const rowBase = style.position === 'top' ? 7 : style.position === 'middle' ? 4 : 1;
@@ -387,37 +537,57 @@ export function generateAssSubtitles(
   const primaryCol = hexToAssColor(style.textColor, textAlpha);
   const highlightCol = hexToAssColor(style.highlightColor, highlightAlpha);
   const glowCol = hexToAssColor(style.highlightColor, glowAlpha);
-  const hasBox = style.backgroundOpacity > 0.05;
-  const outlineCol = hasBox
-    ? hexToAssColor(style.backgroundColor, style.backgroundOpacity)
-    : hexToAssColor(style.strokeColor, strokeAlpha);
-  const shadowHex = style.shadowColor || '#000000';
-  const backCol = hasBox
-    ? hexToAssColor(style.backgroundColor, style.backgroundOpacity)
-    : hexToAssColor(shadowHex, style.shadow ? shadowAlpha : 0);
+  const hasBox = (style.backgroundOpacity ?? 0) > 0.03;
+  const boxCol = hexToAssColor(style.backgroundColor || '#000000', style.backgroundOpacity ?? 0.65);
 
-  const borderStyle = hasBox ? 3 : 1;
-  const padExtra = style.backgroundPadding ? Math.max(2, style.backgroundPadding * 0.5) : 6;
-  const outlineWidth = Number(
-    (hasBox
-      ? Math.max(6, (style.strokeWidth + padExtra) * scaleFactor)
-      : Math.max(0.5, style.strokeWidth * scaleFactor)
-    ).toFixed(1)
+  const hasStroke = (style.strokeWidth ?? 0) > 0 && strokeAlpha > 0.01;
+  const strokeCol = hexToAssColor(style.strokeColor || '#000000', hasStroke ? strokeAlpha : 0);
+  const shadowHex = style.shadowColor || '#000000';
+  const shadowCol = hexToAssColor(shadowHex, style.shadow && shadowAlpha > 0.01 ? shadowAlpha : 0);
+
+  const strokeWidthAss = hasStroke
+    ? Number(Math.max(0.6, style.strokeWidth * scaleFactor * 0.85).toFixed(1))
+    : 0;
+  const boxOutlineAss = Number(
+    Math.max(5, ((style.backgroundPadding ?? 10) * 0.85 + (style.strokeWidth ?? 0) * 0.35) * scaleFactor).toFixed(1)
   );
-  const shadowBase = style.shadowBlur !== undefined ? Math.max(0.8, style.shadowBlur * 0.22) : hasBox ? 1.5 : 2.8;
-  const shadowDepth = style.shadow ? Number((shadowBase * scaleFactor).toFixed(1)) : 0;
-  const boldFlag = style.fontWeight >= 700 ? -1 : 0;
+  const shadowBase = style.shadowBlur !== undefined ? Math.max(0.8, style.shadowBlur * 0.22) : 2.2;
+  const shadowDepth = style.shadow && shadowAlpha > 0.01 ? Number((shadowBase * scaleFactor).toFixed(1)) : 0;
+  const boldFlag = style.fontWeight >= 600 ? -1 : 0;
   const italicFlag = style.italic ? -1 : 0;
   const rawSpacing = style.letterSpacing !== undefined ? style.letterSpacing : style.uppercase ? 0.8 : 0;
   const letterSpacing = Number((rawSpacing * scaleFactor).toFixed(1));
 
-  const marginV =
-    style.position === 'top'
-      ? Math.max(24, Math.round((style.verticalOffset / 100) * outHeight))
-      : style.position === 'bottom'
-        ? Math.max(28, Math.round(((100 - style.verticalOffset) / 100) * outHeight))
-        : 20;
-  const marginH = Math.round(outWidth * (isLandscape ? 0.075 : 0.06));
+  const marginHPercent = isLandscape ? 0.075 : 0.06;
+  const marginH = Math.round(outWidth * marginHPercent);
+
+  // Compute exact (posX, posY) matching ClipPreviewPlayer.tsx CSS layout 1:1
+  const horizPct = Math.max(8, Math.min(92, style.horizontalOffset ?? 50));
+  const isCustomHoriz = Math.abs(horizPct - 50) > 0.5;
+  const posX =
+    style.alignment === 'left' && !isCustomHoriz
+      ? marginH
+      : style.alignment === 'right' && !isCustomHoriz
+        ? outWidth - marginH
+        : Math.round((horizPct / 100) * outWidth);
+
+  let posY: number;
+  let marginV: number;
+  if (style.position === 'top') {
+    const topPct = Math.max(3, Math.min(85, style.verticalOffset));
+    posY = Math.round((topPct / 100) * outHeight);
+    marginV = posY;
+  } else if (style.position === 'middle') {
+    const midPct = Math.max(10, Math.min(90, style.verticalOffset));
+    posY = Math.round((midPct / 100) * outHeight);
+    marginV = 20;
+  } else {
+    const bottomPct = Math.max(3, Math.min(85, 100 - style.verticalOffset));
+    posY = Math.round(((100 - bottomPct) / 100) * outHeight);
+    marginV = Math.round((bottomPct / 100) * outHeight);
+  }
+
+  const posTag = `\\an${alignment}\\pos(${posX},${posY})`;
 
   const header = [
     '[Script Info]',
@@ -429,7 +599,8 @@ export function generateAssSubtitles(
     '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-    `Style: Default,${assFont},${assFontSize},${primaryCol},${highlightCol},${outlineCol},${backCol},${boldFlag},${italicFlag},0,0,100,100,${letterSpacing},0,${borderStyle},${outlineWidth},${shadowDepth},${alignment},${marginH},${marginH},${marginV},1`,
+    `Style: BoxBg,${assFont},${assFontSize},&HFF000000,&HFF000000,${boxCol},${boxCol},${boldFlag},${italicFlag},0,0,100,100,${letterSpacing},0,3,${boxOutlineAss},0,${alignment},${marginH},${marginH},${marginV},1`,
+    `Style: Default,${assFont},${assFontSize},${primaryCol},${highlightCol},${strokeCol},${shadowCol},${boldFlag},${italicFlag},0,0,100,100,${letterSpacing},0,1,${strokeWidthAss},${shadowDepth},${alignment},${marginH},${marginH},${marginV},1`,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
@@ -446,10 +617,11 @@ export function generateAssSubtitles(
   const glowBlur = Number(
     Math.max(1.2, Math.min(7.5, ((style.glowIntensity ?? 14) / 6) * scaleFactor * Math.max(0.2, glowAlpha))).toFixed(1)
   );
-  const hasActivePill = (style.activeWordBgOpacity ?? 0) > 0.08 && Boolean(style.activeWordBgColor);
-  const activePillCol = hasActivePill
-    ? hexToAssColor(style.activeWordBgColor || '#10B981', style.activeWordBgOpacity ?? 0.9)
-    : outlineCol;
+  const hasActivePill = (style.activeWordBgOpacity ?? 0) > 0.04 && Boolean(style.activeWordBgColor);
+  const activePillBgr = hexToAssBgrOnly(style.activeWordBgColor || '#10B981');
+  const activePillAlphaHex = opacityToAssAlphaHex(style.activeWordBgOpacity ?? 0.9);
+  const activePillBord = Number(Math.max(4.5, (5.5 + (style.strokeWidth ?? 0) * 0.35) * scaleFactor).toFixed(1));
+  const extraWordSpaces = (style.wordSpacing ?? 4) >= 9 ? '  ' : ' ';
 
   const lines: string[] = [];
 
@@ -471,7 +643,7 @@ export function generateAssSubtitles(
       if (grpEnd <= 0 || grpStart >= clip.duration) continue;
 
       if (style.wordLevelHighlight) {
-        // Emit one dialogue line per active word inside this chunk for studio-grade synchronized motion
+        // Emit synchronized events per active word inside this chunk
         for (let activeIdx = 0; activeIdx < group.length; activeIdx++) {
           const w = group[activeIdx];
           const wStart = Math.max(0, w.start - clip.startTime + offsetSec);
@@ -486,76 +658,113 @@ export function generateAssSubtitles(
           );
           if (wEnd <= 0 || wStart >= clip.duration) continue;
 
-          const baseBlur = hasBox ? '' : '\\blur0.4';
+          const baseBlur = '\\blur0.4';
           const fadeMs = Math.round(90 / speed);
-          const linePrefix =
+          const fadeTag =
             style.animation === 'fade' || style.animation === 'slide'
               ? activeIdx === 0
-                ? `{\\fad(${fadeMs},0)${baseBlur}}`
+                ? `\\fad(${fadeMs},0)`
                 : activeIdx === group.length - 1
-                  ? `{\\fad(0,${fadeMs})${baseBlur}}`
-                  : baseBlur
-                    ? `{${baseBlur}}`
-                    : ''
-              : baseBlur
-                ? `{${baseBlur}}`
-                : '';
+                  ? `\\fad(0,${fadeMs})`
+                  : ''
+              : '';
+          const linePrefix = `{${posTag}${fadeTag}${baseBlur}}`;
 
           const animDur1 = Math.max(40, Math.round(110 / speed));
           const animDur2 = Math.max(80, Math.round(220 / speed));
           const waveTilt = Math.max(2, Math.min(9, Math.round(waveAmp * 0.55)));
           const waveScaleHi = Math.min(138, activeScalePct + Math.round(waveAmp * 0.9));
 
+          const getActiveGeometryTransform = () => {
+            if (style.animation === 'wave') {
+              return `\\fscx${activeScalePct}\\fscy${waveScaleHi}\\frz${waveTilt}\\t(0,${animDur1},\\fscy${Math.max(96, activeScalePct - 4)}\\frz-${waveTilt})\\t(${animDur1},${animDur2},\\fscy${activeScalePct}\\frz0)`;
+            }
+            if (style.animation === 'bounce') {
+              const bounceY = Math.min(142, activeScalePct + Math.round(waveAmp * 1.4));
+              return `\\fscx${activeScalePct}\\fscy${bounceY}\\t(0,${animDur1},\\fscx${Math.max(102, activeScalePct - 4)}\\fscy${Math.max(102, activeScalePct - 4)})`;
+            }
+            if (style.animation === 'shake') {
+              const shakeDeg = Math.max(2, Math.min(8, Math.round(waveAmp * 0.5)));
+              const s1 = Math.max(25, Math.round(45 / speed));
+              const s2 = s1 * 2;
+              const s3 = s1 * 3;
+              return `\\fscx${activeScalePct}\\fscy${activeScalePct}\\frz${shakeDeg}\\t(0,${s1},\\frz-${shakeDeg})\\t(${s1},${s2},\\frz${Math.round(shakeDeg * 0.6)})\\t(${s2},${s3},\\frz0)`;
+            }
+            if (style.animation === 'neon_pulse' || style.animation === 'glow') {
+              const pulseScale = style.animation === 'neon_pulse' ? Math.max(108, activeScalePct) : activeScalePct;
+              return `\\fscx${pulseScale}\\fscy${pulseScale}\\t(0,${animDur1},\\fscx104\\fscy104)`;
+            }
+            if (style.animation === 'flip') {
+              return `\\frx70\\fscx${activeScalePct}\\fscy${activeScalePct}\\t(0,${animDur1},\\frx0)`;
+            }
+            if (style.animation === 'pop') {
+              const popPeak = Math.min(140, activeScalePct + 6);
+              return `\\fscx${popPeak}\\fscy${popPeak}\\t(0,${animDur1},\\fscx${activeScalePct}\\fscy${activeScalePct})`;
+            }
+            if (style.animation === 'karaoke' || style.animation === 'typewriter') {
+              return `\\fscx${activeScalePct}\\fscy${activeScalePct}`;
+            }
+            return '';
+          };
+
+          const activeGeom = getActiveGeometryTransform();
+
+          // Layer 0: Backdrop Box (`Style: BoxBg`, BorderStyle 3) when backgroundOpacity > 0.03
+          if (hasBox) {
+            const boxTokens = group.map((token, idx) => {
+              const rawWord = formatWordCase(token.word, style);
+              const safeWord = escapeAssText(rawWord);
+              const lineBreak = idx > 0 && idx % effectiveWordsPerLine === 0 ? '\\N' : idx > 0 ? extraWordSpaces : '';
+              if (style.animation === 'typewriter' && idx > activeIdx) {
+                return `${lineBreak}{\\alpha&HFF&}${safeWord}{\\1a&HFF&\\3a${opacityToAssAlphaHex(style.backgroundOpacity ?? 0.65)}\\4a${opacityToAssAlphaHex(style.backgroundOpacity ?? 0.65)}}`;
+              }
+              return `${lineBreak}${safeWord}`;
+            });
+            lines.push(
+              `Dialogue: 0,${formatAssTime(wStart)},${formatAssTime(wEnd)},BoxBg,,0,0,0,,{${posTag}${fadeTag}}${boxTokens.join('')}`
+            );
+          }
+
+          // Layer 1: Active-Word Background Pill when activeWordBgOpacity > 0.04
+          if (hasActivePill) {
+            const pillTokens = group.map((token, idx) => {
+              const rawWord = formatWordCase(token.word, style);
+              const safeWord = escapeAssText(rawWord);
+              const lineBreak = idx > 0 && idx % effectiveWordsPerLine === 0 ? '\\N' : idx > 0 ? extraWordSpaces : '';
+              if (idx === activeIdx) {
+                return `${lineBreak}{\\1a${activePillAlphaHex}\\3a${activePillAlphaHex}\\4a&HFF&\\c${activePillBgr}\\3c${activePillBgr}\\bord${activePillBord}\\shad0\\blur0.6${activeGeom}}${safeWord}{\\1a&HFF&\\3a&HFF&\\4a&HFF&\\bord${strokeWidthAss}\\fscx100\\fscy100\\frz0\\frx0}`;
+              }
+              return `${lineBreak}{\\1a&HFF&\\3a&HFF&\\4a&HFF&}${safeWord}`;
+            });
+            lines.push(
+              `Dialogue: 1,${formatAssTime(wStart)},${formatAssTime(wEnd)},Default,,0,0,0,,{${posTag}${fadeTag}\\1a&HFF&\\3a&HFF&\\4a&HFF&}${pillTokens.join('')}`
+            );
+          }
+
+          // Layer 2: Foreground Crisp Stroked & Shadowed Text + Word Highlight + Animations
           const formattedTokens = group.map((token, idx) => {
             const rawWord = formatWordCase(token.word, style);
             const safeWord = escapeAssText(rawWord);
-            const lineBreak = idx > 0 && idx % effectiveWordsPerLine === 0 ? '\\N' : idx > 0 ? ' ' : '';
+            const lineBreak = idx > 0 && idx % effectiveWordsPerLine === 0 ? '\\N' : idx > 0 ? extraWordSpaces : '';
 
             // Typewriter mode: hide words that haven't been spoken yet
             if (style.animation === 'typewriter' && idx > activeIdx) {
-              return `${lineBreak}{\\alpha&HFF&}${safeWord}{\\alpha&H00&}`;
+              return `${lineBreak}{\\alpha&HFF&}${safeWord}{\\1a${opacityToAssAlphaHex(textAlpha)}\\3a${opacityToAssAlphaHex(hasStroke ? strokeAlpha : 0)}\\4a${opacityToAssAlphaHex(style.shadow ? shadowAlpha : 0)}}`;
             }
 
-            const pillApply = hasActivePill ? `\\3c${activePillCol}` : '';
-            const pillReset = hasActivePill ? `\\3c${outlineCol}` : '';
-
             if (idx === activeIdx) {
-              if (style.animation === 'wave') {
-                return `${lineBreak}{\\c${highlightCol}${pillApply}\\fscx${activeScalePct}\\fscy${waveScaleHi}\\frz${waveTilt}\\t(0,${animDur1},\\fscy${Math.max(96, activeScalePct - 4)}\\frz-${waveTilt})\\t(${animDur1},${animDur2},\\fscy${activeScalePct}\\frz0)}${safeWord}{\\c${primaryCol}${pillReset}\\fscx100\\fscy100\\frz0}`;
-              }
-              if (style.animation === 'bounce') {
-                const bounceY = Math.min(142, activeScalePct + Math.round(waveAmp * 1.4));
-                return `${lineBreak}{\\c${highlightCol}${pillApply}\\fscx${activeScalePct}\\fscy${bounceY}\\t(0,${animDur1},\\fscx${Math.max(102, activeScalePct - 4)}\\fscy${Math.max(102, activeScalePct - 4)})}${safeWord}{\\c${primaryCol}${pillReset}\\fscx100\\fscy100}`;
-              }
-              if (style.animation === 'shake') {
-                const shakeDeg = Math.max(2, Math.min(8, Math.round(waveAmp * 0.5)));
-                const s1 = Math.max(25, Math.round(45 / speed));
-                const s2 = s1 * 2;
-                const s3 = s1 * 3;
-                return `${lineBreak}{\\c${highlightCol}${pillApply}\\fscx${activeScalePct}\\fscy${activeScalePct}\\frz${shakeDeg}\\t(0,${s1},\\frz-${shakeDeg})\\t(${s1},${s2},\\frz${Math.round(shakeDeg * 0.6)})\\t(${s2},${s3},\\frz0)}${safeWord}{\\c${primaryCol}${pillReset}\\fscx100\\fscy100\\frz0}`;
-              }
               if (style.animation === 'neon_pulse' || style.animation === 'glow') {
-                const haloTag = hasBox ? pillApply : `\\3c${glowCol}\\blur${glowBlur}`;
-                const resetHalo = hasBox ? pillReset : `\\3c${outlineCol}\\blur0.4`;
-                const pulseScale = style.animation === 'neon_pulse' ? Math.max(108, activeScalePct) : activeScalePct;
-                return `${lineBreak}{\\c${highlightCol}${haloTag}\\fscx${pulseScale}\\fscy${pulseScale}\\t(0,${animDur1},\\fscx104\\fscy104)}${safeWord}{\\c${primaryCol}${resetHalo}\\fscx100\\fscy100}`;
+                return `${lineBreak}{\\c${highlightCol}\\3c${glowCol}\\blur${glowBlur}${activeGeom}}${safeWord}{\\c${primaryCol}\\3c${strokeCol}\\blur0.4\\fscx100\\fscy100\\frz0\\frx0}`;
               }
-              if (style.animation === 'flip') {
-                return `${lineBreak}{\\c${highlightCol}${pillApply}\\frx70\\fscx${activeScalePct}\\fscy${activeScalePct}\\t(0,${animDur1},\\frx0)}${safeWord}{\\c${primaryCol}${pillReset}\\frx0\\fscx100\\fscy100}`;
-              }
-              if (style.animation === 'pop') {
-                const popPeak = Math.min(140, activeScalePct + 6);
-                return `${lineBreak}{\\c${highlightCol}${pillApply}\\fscx${popPeak}\\fscy${popPeak}\\t(0,${animDur1},\\fscx${activeScalePct}\\fscy${activeScalePct})}${safeWord}{\\c${primaryCol}${pillReset}\\fscx100\\fscy100}`;
-              }
-              if (style.animation === 'karaoke' || style.animation === 'typewriter') {
-                return `${lineBreak}{\\c${highlightCol}${pillApply}\\fscx${activeScalePct}\\fscy${activeScalePct}}${safeWord}{\\c${primaryCol}${pillReset}\\fscx100\\fscy100}`;
-              }
-              return `${lineBreak}{\\c${highlightCol}${pillApply}}${safeWord}{\\c${primaryCol}${pillReset}}`;
+              return `${lineBreak}{\\c${highlightCol}${activeGeom}}${safeWord}{\\c${primaryCol}\\fscx100\\fscy100\\frz0\\frx0}`;
             }
 
             // In Wave mode, neighboring words gently ripple with phase offset
             if (style.animation === 'wave') {
-              const phaseTilt = (idx + activeIdx) % 2 === 0 ? Math.max(1, Math.round(waveTilt * 0.45)) : -Math.max(1, Math.round(waveTilt * 0.45));
+              const phaseTilt =
+                (idx + activeIdx) % 2 === 0
+                  ? Math.max(1, Math.round(waveTilt * 0.45))
+                  : -Math.max(1, Math.round(waveTilt * 0.45));
               return `${lineBreak}{\\frz${phaseTilt}\\t(0,${animDur2},\\frz${-phaseTilt})}${safeWord}{\\frz0}`;
             }
 
@@ -568,28 +777,31 @@ export function generateAssSubtitles(
           });
 
           lines.push(
-            `Dialogue: 0,${formatAssTime(wStart)},${formatAssTime(wEnd)},Default,,0,0,0,,${linePrefix}${formattedTokens.join('')}`
+            `Dialogue: 2,${formatAssTime(wStart)},${formatAssTime(wEnd)},Default,,0,0,0,,${linePrefix}${formattedTokens.join('')}`
           );
         }
       } else {
         const formattedTokens = group.map((token, idx) => {
           const rawWord = formatWordCase(token.word, style);
           const safeWord = escapeAssText(rawWord);
-          const lineBreak = idx > 0 && idx % effectiveWordsPerLine === 0 ? '\\N' : idx > 0 ? ' ' : '';
+          const lineBreak = idx > 0 && idx % effectiveWordsPerLine === 0 ? '\\N' : idx > 0 ? extraWordSpaces : '';
           return `${lineBreak}${safeWord}`;
         });
+        if (hasBox) {
+          lines.push(
+            `Dialogue: 0,${formatAssTime(grpStart)},${formatAssTime(grpEnd)},BoxBg,,0,0,0,,{${posTag}}${formattedTokens.join('')}`
+          );
+        }
         const animTag =
           style.animation === 'fade' || style.animation === 'slide'
-            ? '{\\fad(120,120)\\blur0.4}'
+            ? `{${posTag}\\fad(120,120)\\blur0.4}`
             : style.animation === 'pop' || style.animation === 'bounce'
-              ? '{\\fscx95\\fscy95\\t(0,110,\\fscx100\\fscy100)\\blur0.4}'
+              ? `{${posTag}\\fscx95\\fscy95\\t(0,110,\\fscx100\\fscy100)\\blur0.4}`
               : style.animation === 'wave'
-                ? '{\\frz2\\t(0,180,\\frz-2)\\t(180,360,\\frz0)\\blur0.4}'
-                : hasBox
-                  ? ''
-                  : '{\\blur0.4}';
+                ? `{${posTag}\\frz2\\t(0,180,\\frz-2)\\t(180,360,\\frz0)\\blur0.4}`
+                : `{${posTag}\\blur0.4}`;
         lines.push(
-          `Dialogue: 0,${formatAssTime(grpStart)},${formatAssTime(grpEnd)},Default,,0,0,0,,${animTag}${formattedTokens.join('')}`
+          `Dialogue: 2,${formatAssTime(grpStart)},${formatAssTime(grpEnd)},Default,,0,0,0,,${animTag}${formattedTokens.join('')}`
         );
       }
     }
@@ -847,9 +1059,10 @@ export async function renderChromaCaptionsMp4(params: {
   const inW = project.metadata?.width || 1920;
   const inH = project.metadata?.height || 1080;
   const preserveOriginal = Boolean(
-    clip.preserveOriginalVideo ||
-      clip.isFullVideoCaption ||
-      clip.framing.aspectRatio === 'original'
+    clip.framing.aspectRatio === 'original' &&
+      (clip.preserveOriginalVideo ||
+        clip.isFullVideoCaption ||
+        clip.framing.aspectRatio === 'original')
   );
   const effectiveAspectRatio: AspectRatio = preserveOriginal ? 'original' : clip.framing.aspectRatio;
   const effectiveResolution: ExportResolution =
@@ -894,6 +1107,8 @@ export async function renderChromaCaptionsMp4(params: {
     throw new Error('Invalid output path for Chroma Green Screen MP4.');
   }
 
+  await ensureCaptionFontCached(chromaClip.captionStyle.fontFamily);
+  fs.mkdirSync(FONTS_DIR, { recursive: true });
   const assContent = generateAssSubtitles(project, chromaClip, outW, outH);
   fs.writeFileSync(assPath, assContent, 'utf-8');
 
@@ -936,7 +1151,7 @@ export async function renderChromaCaptionsMp4(params: {
 
   args.push(
     '-vf',
-    `ass='${escapeFilterPath(assPath)}'`,
+    `ass='${escapeFilterPath(assPath)}':fontsdir='${escapeFilterPath(FONTS_DIR)}'`,
     '-map',
     '0:v:0',
     ...(includeAudio ? ['-map', '1:a:0?'] : []),
@@ -1043,9 +1258,10 @@ export async function renderClipWithFFmpeg(params: {
     Boolean(clip.isFullVideoCaption) ||
     (clip.startTime <= 0.05 && clip.endTime >= (project.metadata.duration || 0) - 0.15 && Boolean(clip.preserveOriginalVideo));
   const preserveOriginal = Boolean(
-    clip.preserveOriginalVideo ||
-      clip.isFullVideoCaption ||
-      (clip.framing.aspectRatio === 'original' && options.resolution === 'original')
+    clip.framing.aspectRatio === 'original' &&
+      (clip.preserveOriginalVideo ||
+        clip.isFullVideoCaption ||
+        options.resolution === 'original')
   );
 
   const effectiveAspectRatio: AspectRatio = preserveOriginal ? 'original' : clip.framing.aspectRatio;
@@ -1100,7 +1316,8 @@ export async function renderClipWithFFmpeg(params: {
         clip.framing.focalKeyframes.reduce((acc, k) => acc + k.y, 0) / clip.framing.focalKeyframes.length;
     }
 
-    const useBlurredBackdrop = clip.motionGraphics.backgroundBlur && targetRatio < sourceRatio;
+    const useBlurredBackdrop =
+      clip.motionGraphics.backgroundBlur && Math.abs(targetRatio - sourceRatio) > 0.08;
 
     if (useBlurredBackdrop) {
       // Blurred full-bleed background with centered sharp foreground
@@ -1241,11 +1458,13 @@ export async function renderClipWithFFmpeg(params: {
     );
   }
 
-  // 4. Synchronized High-End ASS Captions Burn-in
+  // 4. Synchronized High-End ASS Captions Burn-in (with cached Google Font .ttf files via fontsdir)
   if (options.embedCaptions && clip.captionStyle.enabled) {
+    await ensureCaptionFontCached(clip.captionStyle.fontFamily);
+    fs.mkdirSync(FONTS_DIR, { recursive: true });
     const assContent = generateAssSubtitles(project, clip, outW, outH);
     fs.writeFileSync(assPath, assContent, 'utf-8');
-    vfParts.push(`ass='${escapeFilterPath(assPath)}'`);
+    vfParts.push(`ass='${escapeFilterPath(assPath)}':fontsdir='${escapeFilterPath(FONTS_DIR)}'`);
   }
 
   // Combine video filtergraph

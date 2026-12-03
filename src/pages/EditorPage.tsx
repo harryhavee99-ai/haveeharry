@@ -104,6 +104,7 @@ export function EditorPage({
   const maxVideoDur = project.metadata?.duration ?? Math.max(draft.endTime, 60);
 
   const commitChange = (updater: (prev: ClipRecord) => ClipRecord) => {
+    setPreviewRendered(false);
     setDraft((prev) => {
       if (!prev) return prev;
       const next = updater(structuredClone(prev));
@@ -414,6 +415,14 @@ export function EditorPage({
                     commitChange((d) => {
                       d.framing.manualX = x;
                       d.framing.manualY = y;
+                      return d;
+                    })
+                  }
+                  onAspectRatioChange={(nextAspectRatio, fitMode) =>
+                    commitChange((d) => {
+                      d.framing.aspectRatio = nextAspectRatio;
+                      d.motionGraphics.backgroundBlur = fitMode === 'contain';
+                      d.preserveOriginalVideo = nextAspectRatio === 'original';
                       return d;
                     })
                   }

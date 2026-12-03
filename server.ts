@@ -38,6 +38,7 @@ import {
 } from './server/pipeline.ts';
 import {
   buildClipDownloadFilename,
+  ensureCaptionFontCached,
   generateAssSubtitles,
   generateSrtSubtitles,
   generateVttSubtitles,
@@ -1816,6 +1817,7 @@ async function createServer() {
       }
       const outW = project.metadata?.width || 1920;
       const outH = project.metadata?.height || 1080;
+      await ensureCaptionFontCached(clip.captionStyle.fontFamily);
       const ass = generateAssSubtitles(project, clip, outW, outH);
       const safeName = clip.title.replace(/[^a-zA-Z0-9-_]/g, '_').replace(/_+/g, '_').slice(0, 60) || 'captions';
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');

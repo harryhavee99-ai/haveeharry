@@ -125,13 +125,43 @@ export function ExportCenterPage({
     }
   };
 
-  const handleDownloadClip = async (clipId: string) => {
+  const handleDownloadClip = async (clip: ProjectRecord['clips'][number]) => {
     setDownloadError(null);
     setDownloadNotice(null);
-    setDownloadingClipId(clipId);
+    setDownloadingClipId(clip.id);
     try {
-      const res = await api.downloadClipMp4(project.id, clipId);
-      setDownloadNotice(`Downloaded ${res.filename} (${formatBytes(res.fileSize)})`);
+      const needsFreshRender =
+        clip.editingStatus === 'edited' ||
+        (clip.renderStatus !== 'export_ready' && !clip.renderedVideoUrl);
+
+      if (needsFreshRender) {
+        await onExportSingle(project.id, clip.id, options);
+        const startedAt = Date.now();
+        while (Date.now() - startedAt < 240_000) {
+          await new Promise((r) => setTimeout(r, 950));
+          const [freshProj, exportsList] = await Promise.all([
+            api.getProject(project.id),
+            api.getExports(project.id),
+          ]);
+          const freshClip = freshProj.clips.find((c) => c.id === clip.id);
+          const job = exportsList.find((j) => j.clipId === clip.id);
+          if (freshClip?.renderStatus === 'failed' || job?.status === 'failed') {
+            throw new Error(freshClip?.renderError || job?.error || 'Failed to render updated MP4.');
+          }
+          if (
+            freshClip &&
+            freshClip.renderStatus === 'export_ready' &&
+            freshClip.editingStatus !== 'edited' &&
+            freshClip.renderedVideoUrl &&
+            (!job || job.status === 'completed')
+          ) {
+            break;
+          }
+        }
+      }
+
+      const res = await api.downloadClipMp4(project.id, clip.id);
+      setDownloadNotice(`Downloaded 1:1 Captioned MP4: ${res.filename} (${formatBytes(res.fileSize)})`);
     } catch (err) {
       setDownloadError(err instanceof Error ? err.message : 'MP4 download failed.');
     } finally {
@@ -508,20 +538,24 @@ export function ExportCenterPage({
                     {isReady ? 'Re-Render' : 'Render MP4'}
                   </button>
 
-                  {isReady && (
-                    <button
-                      onClick={() => void handleDownloadClip(clip.id)}
-                      disabled={isDownloading}
-                      className="studio-btn-gold inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-xs font-semibold whitespace-nowrap disabled:opacity-50"
-                    >
-                      {isDownloading ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Download className="w-3.5 h-3.5" />
-                      )}
-                      {isDownloading ? 'Downloading...' : 'Download MP4'}
-                    </button>
-                  )}
+                  <button
+                    onClick={() => void handleDownloadClip(clip)}
+                    disabled={isDownloading || Boolean(isRendering)}
+                    className="studio-btn-gold inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-xs font-semibold whitespace-nowrap disabled:opacity-50"
+                  >
+                    {isDownloading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    {isDownloading
+                      ? clip.editingStatus === 'edited' || !isReady
+                        ? 'Rendering & Downloading...'
+                        : 'Downloading...'
+                      : clip.editingStatus === 'edited' || !isReady
+                        ? 'Render & Download 1:1 MP4'
+                        : 'Download MP4'}
+                  </button>
                 </div>
               </div>
             );

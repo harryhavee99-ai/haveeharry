@@ -95,8 +95,11 @@ function getStageLabel(clip: ClipRecord, latestJob?: ExportJob): { text: string;
   if (clip.renderStatus === 'failed' || latestJob?.status === 'failed') {
     return { text: 'MP4 Render Failed', tone: 'error' };
   }
+  if ((clip.renderStatus === 'export_ready' || clip.renderedVideoUrl) && clip.editingStatus === 'edited') {
+    return { text: 'Captions Edited (Ready to Render 1:1 MP4)', tone: 'idle' };
+  }
   if (clip.renderStatus === 'export_ready' || clip.renderedVideoUrl) {
-    return { text: 'Export Ready (Verified MP4)', tone: 'ready' };
+    return { text: 'Export Ready (Verified 1:1 MP4)', tone: 'ready' };
   }
   return { text: 'Not Rendered Yet', tone: 'idle' };
 }
@@ -149,7 +152,7 @@ export function ClipsPage({
     for (const clipId of pendingAutoDownloadIds) {
       const clip = project.clips.find((c) => c.id === clipId);
       if (!clip) continue;
-      if (clip.renderStatus === 'export_ready' && clip.renderedVideoUrl) {
+      if (clip.renderStatus === 'export_ready' && clip.renderedVideoUrl && clip.editingStatus !== 'edited') {
         setPendingAutoDownloadIds((prev) => prev.filter((id) => id !== clipId));
         void triggerVerifiedMp4Download(project.id, clip.id);
       } else if (clip.renderStatus === 'failed') {
@@ -318,20 +321,28 @@ export function ClipsPage({
 
   const handleRenderAndDownload = async (clip: ClipRecord) => {
     setActionError(null);
-    if (clip.renderStatus === 'export_ready' && clip.renderedVideoUrl) {
+    if (
+      clip.renderStatus === 'export_ready' &&
+      clip.renderedVideoUrl &&
+      clip.editingStatus !== 'edited'
+    ) {
       await triggerVerifiedMp4Download(project.id, clip.id);
       return;
     }
+    const isOrig = Boolean(
+      clip.framing.aspectRatio === 'original' &&
+        (clip.isFullVideoCaption || clip.preserveOriginalVideo)
+    );
     setBusyClipId(clip.id);
     setPendingAutoDownloadIds((prev) => (prev.includes(clip.id) ? prev : [...prev, clip.id]));
     try {
       await onRenderClipDirect(project.id, clip.id, {
-        resolution: '1080p',
+        resolution: isOrig ? 'original' : '1080p',
         codec: 'h264',
-        fps: 30,
-        quality: 'excellent',
+        fps: isOrig ? 'original' : 30,
+        quality: isOrig ? 'master' : 'excellent',
         embedCaptions: true,
-        includeMusic: true,
+        includeMusic: !isOrig,
       });
     } catch (err) {
       setPendingAutoDownloadIds((prev) => prev.filter((id) => id !== clip.id));
@@ -615,7 +626,9 @@ export function ClipsPage({
                   clip.renderStatus === 'saving';
                 const stageInfo = getStageLabel(clip, latestJob);
                 const isExportReady = Boolean(
-                  !isEncoding && (clip.renderStatus === 'export_ready' || clip.renderedVideoUrl)
+                  !isEncoding &&
+                    (clip.renderStatus === 'export_ready' || clip.renderedVideoUrl) &&
+                    clip.editingStatus !== 'edited'
                 );
                 const fileSize = clip.renderedFileSize ?? latestJob?.fileSize;
                 const renderErr = clip.renderError || (latestJob?.status === 'failed' ? latestJob.error : undefined);

@@ -222,6 +222,18 @@ export function ClipPreviewPlayer({
     setLocalRenderDetail(clip.renderStageDetail);
   }, [clip.id, clip.renderedVideoUrl, clip.renderStatus, clip.renderStageDetail]);
 
+  // Automatically switch back to Live 1:1 interactive preview whenever the user modifies caption style or segments
+  // so they immediately see their live caption adjustments rather than a previously cached H.264 MP4 stream
+  const styleSignature = useMemo(
+    () => JSON.stringify({ cs: clip.captionStyle, segCount: clip.customSegments?.length ?? 0, firstText: clip.customSegments?.[0]?.text ?? '' }),
+    [clip.captionStyle, clip.customSegments]
+  );
+  useEffect(() => {
+    if (!quickRenderingMp4 && verifyRenderedMp4) {
+      setVerifyRenderedMp4(false);
+    }
+  }, [styleSignature]);
+
   // Measure actual preview DOM canvas dimensions via ResizeObserver so caption font size, stroke, padding,
   // and vertical MarginV match the FFmpeg ASS renderer (server/renderer.ts -> generateAssSubtitles) 1:1!
   useEffect(() => {
@@ -1564,19 +1576,19 @@ export function ClipPreviewPlayer({
             onPointerCancel={handleCaptionDragEnd}
             onDoubleClick={startInlineTextEdit}
             style={{
-              // Match libass Alignment (1-3 bottom anchor, 4-6 middle anchor, 7-9 top anchor) & MarginV exactly:
+              // Match libass Alignment (1-3 bottom anchor, 4-6 middle anchor, 7-9 top anchor) & \pos(posX,posY) 1:1:
               ...(cs.position === 'top'
                 ? {
-                    top: `${Math.max(3, Math.min(48, cs.verticalOffset))}%`,
+                    top: `${Math.max(3, Math.min(85, cs.verticalOffset))}%`,
                     transform: 'translate(-50%, 0%)',
                   }
                 : cs.position === 'middle'
                   ? {
-                      top: `${Math.max(25, Math.min(75, cs.verticalOffset))}%`,
+                      top: `${Math.max(10, Math.min(90, cs.verticalOffset))}%`,
                       transform: 'translate(-50%, -50%)',
                     }
                   : {
-                      bottom: `${Math.max(4, Math.min(48, 100 - cs.verticalOffset))}%`,
+                      bottom: `${Math.max(3, Math.min(85, 100 - cs.verticalOffset))}%`,
                       transform: 'translate(-50%, 0%)',
                     }),
               left: `${Math.max(8, Math.min(92, cs.horizontalOffset ?? 50))}%`,
@@ -1689,7 +1701,7 @@ export function ClipPreviewPlayer({
                       )}`
                     : 'none',
                 WebkitTextStroke:
-                  wysiwygMetrics.strokePx > 0 && strokeAlpha > 0.01 && cs.backgroundOpacity <= 0.05
+                  wysiwygMetrics.strokePx > 0 && strokeAlpha > 0.01
                     ? `${wysiwygMetrics.strokePx}px ${hexToRgba(cs.strokeColor, strokeAlpha)}`
                     : undefined,
               }}
