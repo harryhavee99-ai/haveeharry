@@ -9,6 +9,16 @@ import type {
   ProjectRecord,
   SystemCapabilities,
 } from '../../shared/types.ts';
+import {
+  formatAssFromClip,
+  formatSrtFromSegments,
+  formatVttFromSegments,
+  getBrowserProjectClip,
+  handleBrowserFallbackRequest,
+  isStaticBrowserMode,
+  registerLocalVideoFile,
+  storeBrowserUploadChunk,
+} from './browserFallback.ts';
 
 class ApiResponseError extends Error {
   status: number;
@@ -121,6 +131,10 @@ function classifyResponseError(
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  if (isStaticBrowserMode()) {
+    return handleBrowserFallbackRequest<T>(url, init);
+  }
+
   const method = (init?.method || 'GET').toUpperCase();
   const maxAttempts = method === 'GET' ? 4 : 1;
 
@@ -131,6 +145,15 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     });
     const text = await res.text();
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const isVercelStaticHost = Boolean(res.headers.get('x-vercel-id'));
+    const isOwnSpaIndexHtml =
+      text.includes('id="cg-boot-shell"') || text.includes('SkaDoosh — AI Video Clipping');
+
+    // If deployed as a static SPA on Vercel (rewrites /(.*) -> /index.html or 404/405 for non-GET),
+    // switch immediately to the in-browser studio engine without error toasts or retry delays.
+    if (isOwnSpaIndexHtml || (isVercelStaticHost && (res.status === 404 || res.status === 405))) {
+      return handleBrowserFallbackRequest<T>(url, init);
+    }
 
     if (!res.ok) {
       const apiErr = classifyResponseError(res.status, text, `Request failed (${res.status})`, res.url);
@@ -162,6 +185,9 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       text.trimStart().toLowerCase().startsWith('<html');
 
     if (looksHtml) {
+      if (isVercelStaticHost) {
+        return handleBrowserFallbackRequest<T>(url, init);
+      }
       const apiErr = classifyResponseError(res.status, text, 'Unexpected HTML response.', res.url);
       if (apiErr.code === 'warmup' && attempt < maxAttempts) {
         await new Promise((r) => setTimeout(r, 1200 * attempt));
@@ -572,6 +598,42 @@ export const api = {
     format: 'srt' | 'vtt' | 'ass',
     fallbackName = 'SkaDoosh_Captions'
   ): Promise<{ filename: string; fileSize: number }> => {
+    const mimeMap: Record<'srt' | 'vtt' | 'ass', string> = {
+      srt: 'application/x-subrip;charset=utf-8',
+      vtt: 'text/vtt;charset=utf-8',
+      ass: 'text/plain;charset=utf-8',
+    };
+
+    if (isStaticBrowserMode()) {
+      const { project, clip } = getBrowserProjectClip(projectId, clipId);
+      if (!clip) throw new Error('Clip not found.');
+      const segs =
+        clip.customSegments && clip.customSegments.length > 0
+          ? clip.customSegments
+          : (project?.transcript || []).filter((s) => s.end > clip.startTime && s.start < clip.endTime);
+      const textContent =
+        format === 'srt'
+          ? formatSrtFromSegments(segs, clip.startTime)
+          : format === 'vtt'
+            ? formatVttFromSegments(segs, clip.startTime)
+            : formatAssFromClip(clip);
+      const blob = new Blob([textContent], { type: mimeMap[format] });
+      const filename = `${fallbackName.replace(/[^a-zA-Z0-9-_]/g, '_') || 'captions'}.${format}`;
+      const objectUrl = URL.createObjectURL(blob);
+      try {
+        const link = document.createElement('a');
+        link.href = objectUrl;
+        link.download = filename;
+        link.rel = 'noopener';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 15_000);
+      }
+      return { filename, fileSize: blob.size };
+    }
+
     const res = await fetch(`/api/projects/${projectId}/clips/${clipId}/subtitles.${format}`, {
       method: 'GET',
       credentials: 'include',
@@ -603,11 +665,6 @@ export const api = {
       throw new Error(`No captions available to download for .${format.toUpperCase()}. Please generate captions first.`);
     }
 
-    const mimeMap: Record<'srt' | 'vtt' | 'ass', string> = {
-      srt: 'application/x-subrip;charset=utf-8',
-      vtt: 'text/vtt;charset=utf-8',
-      ass: 'text/plain;charset=utf-8',
-    };
     const blob = new Blob([textContent], { type: mimeMap[format] });
 
     const disp = res.headers.get('content-disposition') || '';
@@ -1060,8 +1117,21 @@ export function createResumableUploader(params: {
   const sendChunkViaXhr = (
     chunkIdx: number,
     blob: Blob
-  ): Promise<{ status: number; text: string; contentType: string; responseUrl: string }> =>
-    new Promise((resolve, reject) => {
+  ): Promise<{ status: number; text: string; contentType: string; responseUrl: string }> => {
+    if (isStaticBrowserMode() && projectId) {
+      registerLocalVideoFile(projectId, file);
+      storeBrowserUploadChunk(projectId, chunkIdx, blob);
+      inFlightChunkBytes.set(chunkIdx, blob.size);
+      emit('uploading');
+      return Promise.resolve({
+        status: 200,
+        text: JSON.stringify({ received: chunkIdx }),
+        contentType: 'application/json',
+        responseUrl: '',
+      });
+    }
+
+    return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       activeXhrs.add(xhr);
       xhr.open('POST', `/api/uploads/${projectId}/chunk/${chunkIdx}`, true);
@@ -1112,6 +1182,7 @@ export function createResumableUploader(params: {
 
       xhr.send(blob);
     });
+  };
 
   const uploadSingleChunk = async (chunkIdx: number): Promise<'ok' | 'paused' | 'cancelled' | 'reset_session'> => {
     const start = chunkIdx * CHUNK_SIZE;

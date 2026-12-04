@@ -31,11 +31,25 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
+function getResolvedGeminiApiKey(): string | undefined {
+  const candidates = [
+    process.env.GEMINI_API_KEY,
+    process.env.VITE_GEMINI_API_KEY,
+    process.env.GOOGLE_API_KEY,
+  ];
+  for (const key of candidates) {
+    if (key && key.trim().length > 10 && key.trim() !== 'MY_GEMINI_API_KEY') {
+      return key.trim();
+    }
+  }
+  return undefined;
+}
+
 function getClient(apiVersion: 'v1beta' | 'v1' = 'v1beta'): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+  const apiKey = getResolvedGeminiApiKey();
+  if (!apiKey) {
     throw new Error(
-      'GEMINI_API_KEY is not configured. Please configure your Gemini API key in Settings > Secrets to enable AI transcription and highlight selection.'
+      'GEMINI_API_KEY is not configured. Please configure GEMINI_API_KEY (or VITE_GEMINI_API_KEY) in your Environment Variables to enable AI transcription and highlight selection.'
     );
   }
   return new GoogleGenAI({
@@ -50,8 +64,7 @@ function getClient(apiVersion: 'v1beta' | 'v1' = 'v1beta'): GoogleGenAI {
 }
 
 export function isGeminiConfigured(): boolean {
-  const key = process.env.GEMINI_API_KEY;
-  return Boolean(key && key.trim().length > 10 && key !== 'MY_GEMINI_API_KEY');
+  return Boolean(getResolvedGeminiApiKey());
 }
 
 function parseJsonSafely<T>(rawText: string | undefined, fallback: T): T {

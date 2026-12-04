@@ -76,10 +76,17 @@ function readInitialWorkspaceState(): {
 } {
   try {
     const hash = window.location.hash.replace(/^#/, '');
-    const params = new URLSearchParams(hash);
-    const hashPage = params.get('page') as NavPage | null;
-    const hashProject = params.get('project');
-    const hashClip = params.get('clip');
+    const hashParams = new URLSearchParams(hash);
+    const searchParams = new URLSearchParams(window.location.search);
+    const pathSegment = window.location.pathname
+      .replace(/^\/+|\/+$/g, '')
+      .split('/')[0]
+      ?.toLowerCase() as NavPage | undefined;
+
+    const hashPage = (hashParams.get('page') || searchParams.get('page')) as NavPage | null;
+    const pathPage = pathSegment && VALID_PAGES.includes(pathSegment) ? pathSegment : null;
+    const hashProject = hashParams.get('project') || searchParams.get('project');
+    const hashClip = hashParams.get('clip') || searchParams.get('clip');
 
     const raw = window.localStorage.getItem(STORAGE_KEY);
     const saved = raw ? (JSON.parse(raw) as { page?: NavPage; projectId?: string | null; clipId?: string | null }) : {};
@@ -87,9 +94,11 @@ function readInitialWorkspaceState(): {
     const page =
       hashPage && VALID_PAGES.includes(hashPage)
         ? hashPage
-        : saved.page && VALID_PAGES.includes(saved.page)
-          ? saved.page
-          : 'dashboard';
+        : pathPage
+          ? pathPage
+          : saved.page && VALID_PAGES.includes(saved.page)
+            ? saved.page
+            : 'dashboard';
 
     return {
       page,
