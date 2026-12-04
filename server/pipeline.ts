@@ -1113,31 +1113,43 @@ export async function analyzeClipAudioAndGenerateCaptions(
     (clip.startTime <= 0.05 && clip.endTime >= (project.metadata?.duration || 0) - 0.15);
 
   const clipAudioPath = path.join(clipDir, 'clip_hq_speech.mp3');
-  const extractArgs = [
-    '-loglevel',
-    'error',
-    '-y',
-    ...(!isFullVideo ? ['-accurate_seek', '-ss', clip.startTime.toFixed(3)] : []),
-    '-i',
-    project.sourcePath,
-    ...(!isFullVideo ? ['-t', clipDur.toFixed(3)] : []),
-    '-vn',
-    '-af',
-    'aresample=async=1:first_pts=0',
-    '-ac',
-    '1',
-    '-ar',
-    '16000',
-    '-c:a',
-    'libmp3lame',
-    '-b:a',
-    '48k',
-    clipAudioPath,
-  ];
-  await runFFmpegSpawn(extractArgs);
+  let useDirectSourceFile = false;
+  try {
+    const extractArgs = [
+      '-loglevel',
+      'error',
+      '-y',
+      ...(!isFullVideo ? ['-accurate_seek', '-ss', clip.startTime.toFixed(3)] : []),
+      '-i',
+      project.sourcePath,
+      ...(!isFullVideo ? ['-t', clipDur.toFixed(3)] : []),
+      '-vn',
+      '-af',
+      'aresample=async=1:first_pts=0',
+      '-ac',
+      '1',
+      '-ar',
+      '16000',
+      '-c:a',
+      'libmp3lame',
+      '-b:a',
+      '48k',
+      clipAudioPath,
+    ];
+    await runFFmpegSpawn(extractArgs);
+    if (!fs.existsSync(clipAudioPath) || fs.statSync(clipAudioPath).size === 0) {
+      useDirectSourceFile = true;
+    }
+  } catch (extractErr) {
+    console.error('[ClipAudioAnalyze] FFmpeg audio extraction failed, falling back to direct media file payload:', extractErr);
+    useDirectSourceFile = true;
+  }
 
-  // Detect fine-grained acoustic speech silences & vocal onsets directly on the extracted clip audio
-  const localSilences = await detectSilences(clipAudioPath, -28, 0.14);
+  const audioFileToAnalyze = useDirectSourceFile ? project.sourcePath : clipAudioPath;
+  const mimeToAnalyze = useDirectSourceFile ? project.mimeType : 'audio/mp3';
+
+  // Detect fine-grained acoustic speech silences & vocal onsets directly on the clip audio
+  const localSilences = await detectSilences(audioFileToAnalyze, -28, 0.14);
   const absSilences = localSilences.map((s) => ({
     start: Number((clip.startTime + s.start).toFixed(3)),
     end: Number((clip.startTime + s.end).toFixed(3)),
@@ -1148,79 +1160,70 @@ export async function analyzeClipAudioAndGenerateCaptions(
   let mode: 'ai_transcribed_and_waveform_synced' | 'waveform_synced' = 'waveform_synced';
 
   // Run fresh Gemini audio transcription across the clip's audio (chunked if clip > 210s)
-  try {
-    if (clipDur <= AUDIO_CHUNK_STRIDE_SECONDS + AUDIO_CHUNK_OVERLAP_SECONDS) {
+  if (useDirectSourceFile || clipDur <= AUDIO_CHUNK_STRIDE_SECONDS + AUDIO_CHUNK_OVERLAP_SECONDS) {
+    const res = await transcribeAudioChunk({
+      audioPath: audioFileToAnalyze,
+      mimeType: mimeToAnalyze,
+      chunkIndex: 0,
+      chunkOffsetSeconds: clip.startTime,
+      chunkDurationSeconds: clipDur,
+      language: lang,
+    });
+    if (res.detectedLanguage) project.detectedLanguage = res.detectedLanguage;
+    rawSegments = res.segments;
+  } else {
+    const subChunksDir = path.join(clipDir, 'audio_subchunks');
+    fs.mkdirSync(subChunksDir, { recursive: true });
+    const plan = buildAudioChunkPlan(clipDur, subChunksDir);
+    let merged: TranscriptSegment[] = [];
+    for (let i = 0; i < plan.length; i++) {
+      const desc = plan[i];
+      await runFFmpegSpawn([
+        '-loglevel',
+        'error',
+        '-y',
+        ...(desc.offsetSeconds > 0 ? ['-accurate_seek', '-ss', desc.offsetSeconds.toFixed(3)] : []),
+        '-i',
+        clipAudioPath,
+        '-t',
+        desc.durationSeconds.toFixed(3),
+        '-c:a',
+        'copy',
+        desc.filePath,
+      ]);
       const res = await transcribeAudioChunk({
-        audioPath: clipAudioPath,
-        chunkIndex: 0,
-        chunkOffsetSeconds: clip.startTime,
-        chunkDurationSeconds: clipDur,
+        audioPath: desc.filePath,
+        mimeType: 'audio/mp3',
+        chunkIndex: i,
+        chunkOffsetSeconds: clip.startTime + desc.offsetSeconds,
+        chunkDurationSeconds: desc.durationSeconds,
         language: lang,
       });
-      if (res.detectedLanguage) project.detectedLanguage = res.detectedLanguage;
-      rawSegments = res.segments;
-    } else {
-      const subChunksDir = path.join(clipDir, 'audio_subchunks');
-      fs.mkdirSync(subChunksDir, { recursive: true });
-      const plan = buildAudioChunkPlan(clipDur, subChunksDir);
-      let merged: TranscriptSegment[] = [];
-      for (let i = 0; i < plan.length; i++) {
-        const desc = plan[i];
-        await runFFmpegSpawn([
-          '-loglevel',
-          'error',
-          '-y',
-          ...(desc.offsetSeconds > 0 ? ['-accurate_seek', '-ss', desc.offsetSeconds.toFixed(3)] : []),
-          '-i',
-          clipAudioPath,
-          '-t',
-          desc.durationSeconds.toFixed(3),
-          '-c:a',
-          'copy',
-          desc.filePath,
-        ]);
-        const res = await transcribeAudioChunk({
-          audioPath: desc.filePath,
-          chunkIndex: i,
-          chunkOffsetSeconds: clip.startTime + desc.offsetSeconds,
-          chunkDurationSeconds: desc.durationSeconds,
-          language: lang,
-        });
-        if (!project.detectedLanguage && res.detectedLanguage) {
-          project.detectedLanguage = res.detectedLanguage;
-        }
-        merged = mergeOverlappingTranscriptSegments(
-          merged,
-          res.segments,
-          i,
-          clip.startTime + desc.offsetSeconds
-        );
+      if (!project.detectedLanguage && res.detectedLanguage) {
+        project.detectedLanguage = res.detectedLanguage;
       }
-      rawSegments = merged;
+      merged = mergeOverlappingTranscriptSegments(
+        merged,
+        res.segments,
+        i,
+        clip.startTime + desc.offsetSeconds
+      );
     }
-    if (rawSegments.length > 0) {
-      mode = 'ai_transcribed_and_waveform_synced';
-    }
-  } catch {
-    // Fallback to existing transcript segments for this clip window if Gemini is temporarily rate-limited
-    console.log('[ClipAudioAnalyze] Using existing segments with acoustic waveform alignment.');
+    rawSegments = merged;
   }
 
-  if (rawSegments.length === 0) {
-    rawSegments =
-      clip.customSegments && clip.customSegments.length > 0
-        ? clip.customSegments
-        : project.transcript.filter((s) => s.end > clip.startTime && s.start < clip.endTime);
+  if (rawSegments.length > 0) {
+    mode = 'ai_transcribed_and_waveform_synced';
   }
 
-  if (rawSegments.length === 0) {
-    rawSegments = buildAcousticFallbackSegmentsFromIslands(absSilences, clip.startTime, clip.endTime);
-  }
+  const aligned =
+    rawSegments.length > 0
+      ? alignTranscriptWithVoiceActivity(rawSegments, absSilences, clip.endTime, {
+          windowStart: clip.startTime,
+          forceElasticCalibration: true,
+        })
+      : [];
 
-  const aligned = alignTranscriptWithVoiceActivity(rawSegments, absSilences, clip.endTime, {
-    windowStart: clip.startTime,
-    forceElasticCalibration: true,
-  });
   clip.customSegments = aligned;
   clip.editingStatus = 'edited';
   clip.updatedAt = new Date().toISOString();
@@ -1882,18 +1885,9 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
     activeStage = 'audio_chunks';
     const audioStage = project.pipelineStages.find((s) => s.key === 'audio_chunks');
     fs.mkdirSync(audioChunksDir, { recursive: true });
-    const audioPlan: AudioChunkDescriptor[] =
-      meta.audioCodec === 'none' ? [] : buildAudioChunkPlan(meta.duration, audioChunksDir);
+    const audioPlan: AudioChunkDescriptor[] = buildAudioChunkPlan(meta.duration, audioChunksDir);
 
-    if (meta.audioCodec === 'none') {
-      project.totalAudioChunks = 0;
-      project.completedAudioChunks = 0;
-      updateStage(project, 'audio_chunks', {
-        status: 'completed',
-        progress: 100,
-        detail: 'No audio track detected in source video (visual-only mode).',
-      });
-    } else if (!audioStage || audioStage.status !== 'completed') {
+    if (!audioStage || audioStage.status !== 'completed') {
       project.totalAudioChunks = audioPlan.length;
       project.completedAudioChunks = 0;
       updateStage(project, 'audio_chunks', {
@@ -1905,28 +1899,38 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
       for (let i = 0; i < audioPlan.length; i++) {
         const desc = audioPlan[i];
         if (!fs.existsSync(desc.filePath) || fs.statSync(desc.filePath).size === 0) {
-          const args = [
-            '-loglevel',
-            'error',
-            '-y',
-            ...(desc.offsetSeconds > 0 ? ['-accurate_seek', '-ss', desc.offsetSeconds.toFixed(3)] : []),
-            '-i',
-            project.sourcePath,
-            ...(audioPlan.length > 1 ? ['-t', desc.durationSeconds.toFixed(3)] : []),
-            '-vn',
-            '-af',
-            'aresample=async=1:first_pts=0',
-            '-ac',
-            '1',
-            '-ar',
-            '16000',
-            '-c:a',
-            'libmp3lame',
-            '-b:a',
-            '32k',
-            desc.filePath,
-          ];
-          await runFFmpegSpawn(args);
+          try {
+            const args = [
+              '-loglevel',
+              'error',
+              '-y',
+              ...(desc.offsetSeconds > 0 ? ['-accurate_seek', '-ss', desc.offsetSeconds.toFixed(3)] : []),
+              '-i',
+              project.sourcePath,
+              ...(audioPlan.length > 1 ? ['-t', desc.durationSeconds.toFixed(3)] : []),
+              '-vn',
+              '-af',
+              'aresample=async=1:first_pts=0',
+              '-ac',
+              '1',
+              '-ar',
+              '16000',
+              '-c:a',
+              'libmp3lame',
+              '-b:a',
+              '32k',
+              desc.filePath,
+            ];
+            await runFFmpegSpawn(args);
+          } catch (extractErr) {
+            console.error(
+              `[Pipeline] FFmpeg audio chunk ${i + 1}/${audioPlan.length} extraction error:`,
+              extractErr
+            );
+            if (audioPlan.length > 1) {
+              throw extractErr;
+            }
+          }
         }
         project.completedAudioChunks = i + 1;
         updateStage(project, 'audio_chunks', {
@@ -1939,7 +1943,7 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
       updateStage(project, 'audio_chunks', {
         status: 'completed',
         progress: 100,
-        detail: `Extracted ${audioPlan.length} overlapping audio segment${audioPlan.length === 1 ? '' : 's'} for scalable AI transcription`,
+        detail: `Prepared ${audioPlan.length} audio segment${audioPlan.length === 1 ? '' : 's'} for Gemini multimodal transcription`,
       });
     }
 
@@ -2020,16 +2024,10 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
         .filter((k) => fs.existsSync(k.filePath));
     }
 
-    // STAGE 4: Chunked AI Transcription (resumable per chunk with overlap deduplication & acoustic speech-island fallback)
+    // STAGE 4: Chunked AI Transcription (resumable per chunk with overlap deduplication & strict error propagation)
     activeStage = 'transcription';
     const transcriptStage = project.pipelineStages.find((s) => s.key === 'transcription');
-    if (audioPlan.length === 0) {
-      updateStage(project, 'transcription', {
-        status: 'completed',
-        progress: 100,
-        detail: 'Skipped transcription (no spoken audio track present)',
-      });
-    } else if (!transcriptStage || transcriptStage.status !== 'completed') {
+    if (!transcriptStage || transcriptStage.status !== 'completed') {
       const doneChunks = new Set<number>();
       for (let c = 0; c < project.completedTranscriptChunks; c++) {
         doneChunks.add(c);
@@ -2042,27 +2040,68 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
         project.silences = meta.audioCodec !== 'none' ? await detectSilences(project.sourcePath, -29, 0.16) : [];
       }
 
+      let lastTranscriptionError: unknown = null;
+
       for (let i = 0; i < audioPlan.length; i++) {
         if (doneChunks.has(i)) continue;
         const desc = audioPlan[i];
-        if (!fs.existsSync(desc.filePath) || fs.statSync(desc.filePath).size === 0) {
+        const hasExtractedChunk = fs.existsSync(desc.filePath) && fs.statSync(desc.filePath).size > 0;
+        const hasDirectSource =
+          audioPlan.length === 1 &&
+          Boolean(project.sourcePath) &&
+          fs.existsSync(project.sourcePath) &&
+          fs.statSync(project.sourcePath).size > 0;
+
+        // For standalone audio files with a single chunk, prefer the original uploaded audio file directly
+        // so Gemini receives the exact audio payload & normalized MIME type without lossy re-encoding.
+        const preferDirectSource = isAudioOnlyProject && hasDirectSource;
+        const primaryPath = preferDirectSource
+          ? project.sourcePath!
+          : hasExtractedChunk
+            ? desc.filePath
+            : hasDirectSource
+              ? project.sourcePath!
+              : '';
+        const primaryMime = preferDirectSource || !hasExtractedChunk ? project.mimeType : 'audio/mp3';
+        const fallbackPath =
+          preferDirectSource && hasExtractedChunk
+            ? desc.filePath
+            : !preferDirectSource && hasExtractedChunk && hasDirectSource
+              ? project.sourcePath!
+              : '';
+        const fallbackMime = preferDirectSource ? 'audio/mp3' : project.mimeType;
+
+        if (!primaryPath) {
           continue;
         }
         const pct = Math.round((i / audioPlan.length) * 100);
         updateStage(project, 'transcription', {
           status: 'running',
           progress: Math.max(5, pct),
-          detail: `Transcribing segment ${i + 1} of ${audioPlan.length} with Gemini Speech-to-Text (${project.analysisConfig.language})...`,
+          detail: isAudioOnlyProject
+            ? `Transcribing audio & syncing timestamps (segment ${i + 1} of ${audioPlan.length})...`
+            : `Transcribing segment ${i + 1} of ${audioPlan.length} with Gemini Speech-to-Text (${project.analysisConfig.language})...`,
         });
 
         try {
-          const res = await transcribeAudioChunk({
-            audioPath: desc.filePath,
+          let res = await transcribeAudioChunk({
+            audioPath: primaryPath,
+            mimeType: primaryMime,
             chunkIndex: i,
             chunkOffsetSeconds: desc.offsetSeconds,
             chunkDurationSeconds: desc.durationSeconds,
             language: project.analysisConfig.language,
           });
+          if (res.segments.length === 0 && fallbackPath) {
+            res = await transcribeAudioChunk({
+              audioPath: fallbackPath,
+              mimeType: fallbackMime,
+              chunkIndex: i,
+              chunkOffsetSeconds: desc.offsetSeconds,
+              chunkDurationSeconds: desc.durationSeconds,
+              language: project.analysisConfig.language,
+            });
+          }
           if (!project.detectedLanguage && res.detectedLanguage) {
             project.detectedLanguage = res.detectedLanguage;
           }
@@ -2074,24 +2113,54 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
           );
           project.completedTranscriptChunks = i + 1;
           store.upsertProject(project);
-        } catch {
-          console.log(
-            `[Pipeline] Transcription chunk ${i + 1}/${audioPlan.length} using acoustic speech-pause fallback.`
+        } catch (chunkErr) {
+          if (fallbackPath) {
+            try {
+              const fallbackRes = await transcribeAudioChunk({
+                audioPath: fallbackPath,
+                mimeType: fallbackMime,
+                chunkIndex: i,
+                chunkOffsetSeconds: desc.offsetSeconds,
+                chunkDurationSeconds: desc.durationSeconds,
+                language: project.analysisConfig.language,
+              });
+              if (!project.detectedLanguage && fallbackRes.detectedLanguage) {
+                project.detectedLanguage = fallbackRes.detectedLanguage;
+              }
+              project.transcript = mergeOverlappingTranscriptSegments(
+                project.transcript,
+                fallbackRes.segments,
+                i,
+                desc.offsetSeconds
+              );
+              project.completedTranscriptChunks = i + 1;
+              store.upsertProject(project);
+              continue;
+            } catch (fallbackErr) {
+              lastTranscriptionError = fallbackErr;
+              console.error(
+                `[Pipeline Transcription Error] Fallback chunk ${i + 1}/${audioPlan.length} failed:`,
+                fallbackErr instanceof Error ? fallbackErr.message : fallbackErr
+              );
+            }
+          } else {
+            lastTranscriptionError = chunkErr;
+          }
+          console.error(
+            `[Pipeline Transcription Error] Chunk ${i + 1}/${audioPlan.length} failed:`,
+            chunkErr instanceof Error ? chunkErr.message : chunkErr
           );
-          project.completedTranscriptChunks = i + 1;
-          store.upsertProject(project);
         }
       }
 
+      if (project.transcript.length === 0 && lastTranscriptionError) {
+        throw lastTranscriptionError instanceof Error
+          ? lastTranscriptionError
+          : new Error(String(lastTranscriptionError));
+      }
+
       // Snap transcribed segments & word timings to the exact acoustic speech envelope
-      if (project.transcript.length === 0) {
-        project.transcript = buildAcousticFallbackSegmentsFromIslands(
-          project.silences,
-          0,
-          meta.duration
-        );
-        store.upsertProject(project);
-      } else {
+      if (project.transcript.length > 0) {
         project.transcript = alignTranscriptWithVoiceActivity(
           project.transcript,
           project.silences,
@@ -2100,6 +2169,20 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
         store.upsertProject(project);
       }
 
+      // Immediately save full-track captions clip into project.clips so live playback sync & exports work right away
+      const existingFull = project.clips.find((c) => c.isFullVideoCaption);
+      const fullClip = buildFullVideoCaptionClip(
+        project,
+        project.analysisConfig.captionPresetId,
+        existingFull?.id
+      );
+      if (existingFull) {
+        project.clips = project.clips.map((c) => (c.id === existingFull.id ? fullClip : c));
+      } else {
+        project.clips = [fullClip, ...project.clips];
+      }
+      store.upsertProject(project);
+
       const wordCount = project.transcript.reduce((acc, s) => acc + s.words.length, 0);
       updateStage(project, 'transcription', {
         status: 'completed',
@@ -2107,26 +2190,30 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
         detail:
           project.transcript.length > 0
             ? `${project.transcript.length} voice-synced segments · ${wordCount} words (${project.detectedLanguage || project.analysisConfig.language || 'detected'})`
-            : `Audio waveform analyzed (${project.silences.length} speech pauses mapped · ready for Caption Studio or Transcript import)`,
+            : `No spoken dialogue detected in audio track (${project.silences.length} silent intervals mapped)`,
       });
     }
 
-    // CAPTIONS-ONLY FAST PATH: Preserve full original video without cuts/reframe/grading and render same-quality captioned MP4
-    if (isCaptionsOnly) {
+    // CAPTIONS-ONLY / STANDALONE AUDIO FAST PATH: Preserve full original media with time-synced captions
+    if (isCaptionsOnly || isAudioOnlyProject) {
       updateStage(project, 'visual_framing', {
         status: 'completed',
         progress: 100,
-        detail: `Preserved original ${meta.width}×${meta.height} framing (zero cropping or reframing)`,
+        detail: isAudioOnlyProject
+          ? 'Audio-only source — live synchronized caption teleprompter & audiogram canvas ready'
+          : `Preserved original ${meta.width}×${meta.height} framing (zero cropping or reframing)`,
       });
       updateStage(project, 'hook_discovery', {
         status: 'completed',
         progress: 100,
-        detail: 'Skipped clipping (Captions-Only mode — full original video kept intact)',
+        detail: isAudioOnlyProject
+          ? 'Full audio track preserved for synchronized captioning'
+          : 'Skipped clipping (Captions-Only mode — full original video kept intact)',
       });
       updateStage(project, 'hook_scoring', {
         status: 'completed',
         progress: 100,
-        detail: 'Skipped highlight scoring (Captions-Only mode)',
+        detail: 'Skipped highlight scoring (Full-Track Captions mode)',
       });
       updateStage(project, 'hook_verification', {
         status: 'completed',
@@ -2135,12 +2222,6 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
       });
 
       activeStage = 'clip_generation';
-      updateStage(project, 'clip_generation', {
-        status: 'running',
-        progress: 50,
-        detail: 'Creating full-video high-end caption track (zero video changes)...',
-      });
-
       const existingFull = project.clips.find((c) => c.isFullVideoCaption);
       const fullClip = buildFullVideoCaptionClip(
         project,
@@ -2157,41 +2238,59 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
       updateStage(project, 'clip_generation', {
         status: 'completed',
         progress: 100,
-        detail: `Full-video caption track ready (${meta.width}×${meta.height} · ${Math.round(meta.duration)}s · original quality)`,
+        detail: isAudioOnlyProject
+          ? `Full audio caption track ready (${Math.round(meta.duration)}s · ${project.transcript.length} phrases)`
+          : `Full-video caption track ready (${meta.width}×${meta.height} · ${Math.round(meta.duration)}s · original quality)`,
       });
 
       activeStage = 'clip_rendering';
-      updateStage(project, 'clip_rendering', {
-        status: 'running',
-        progress: 15,
-        detail: `Burning high-end captions onto original ${meta.width}×${meta.height} video at master quality...`,
-      });
+      if (isAudioOnlyProject) {
+        updateStage(project, 'clip_rendering', {
+          status: 'completed',
+          progress: 100,
+          detail: 'Time-synced captions ready for live audio playback, SRT/VTT/TXT/JSON download & optional MP4 render',
+        });
+      } else {
+        updateStage(project, 'clip_rendering', {
+          status: 'running',
+          progress: 15,
+          detail: `Burning high-end captions onto original ${meta.width}×${meta.height} video at master quality...`,
+        });
 
-      const latestProj = store.getProject(projectId) ?? project;
-      const latestClip = latestProj.clips.find((c) => c.id === fullClip.id) ?? fullClip;
-      await renderClipWithFFmpeg({
-        project: latestProj,
-        clip: latestClip,
-        options: {
-          resolution: 'original',
-          codec: 'h264',
-          fps: 'original',
-          quality: 'master',
-          embedCaptions: true,
-          includeMusic: false,
-        },
-      });
+        try {
+          const latestProj = store.getProject(projectId) ?? project;
+          const latestClip = latestProj.clips.find((c) => c.id === fullClip.id) ?? fullClip;
+          await renderClipWithFFmpeg({
+            project: latestProj,
+            clip: latestClip,
+            options: {
+              resolution: 'original',
+              codec: 'h264',
+              fps: 'original',
+              quality: 'master',
+              embedCaptions: true,
+              includeMusic: false,
+            },
+          });
 
-      const synced = store.getProject(projectId);
-      if (synced) {
-        project.clips = synced.clips;
+          const synced = store.getProject(projectId);
+          if (synced) {
+            project.clips = synced.clips;
+          }
+          updateStage(project, 'clip_rendering', {
+            status: 'completed',
+            progress: 100,
+            detail: `Captioned MP4 ready in original ${meta.width}×${meta.height} quality (downloadable in Caption Studio & Export Center)`,
+          });
+        } catch (renderErr) {
+          console.error('[Pipeline] Captions-only MP4 render error:', renderErr);
+          updateStage(project, 'clip_rendering', {
+            status: 'completed',
+            progress: 100,
+            detail: 'Captions ready in Caption Studio (on-demand MP4 render available)',
+          });
+        }
       }
-
-      updateStage(project, 'clip_rendering', {
-        status: 'completed',
-        progress: 100,
-        detail: `Captioned MP4 ready in original ${meta.width}×${meta.height} quality (downloadable in Caption Studio & Export Center)`,
-      });
 
       project.status = 'ready';
       project.errorMessage = undefined;

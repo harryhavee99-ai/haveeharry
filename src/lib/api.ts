@@ -21,7 +21,7 @@ import {
   registerLocalVideoFile,
   storeBrowserUploadChunk,
 } from './browserFallback.ts';
-import { isAudioFilenameOrMime } from '../../shared/presets.ts';
+import { isAudioFilenameOrMime, resolveMediaMimeType } from '../../shared/presets.ts';
 
 class ApiResponseError extends Error {
   status: number;
@@ -164,6 +164,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
         await new Promise((r) => setTimeout(r, 1200 * attempt));
         continue;
       }
+      console.error(`[API Request Failed] ${method} ${url} -> HTTP ${res.status}:`, apiErr.message);
       throw apiErr;
     }
 
@@ -1100,6 +1101,7 @@ export function createResumableUploader(params: {
   };
 
   const initSession = async (): Promise<void> => {
+    const resolvedMime = resolveMediaMimeType(file.name, file.type);
     const initRes = await retryJsonCall('Initializing high-speed upload', () =>
       requestJson<{ uploadId?: string; projectId: string; chunkSize: number }>('/api/uploads/init', {
         method: 'POST',
@@ -1107,7 +1109,7 @@ export function createResumableUploader(params: {
         body: JSON.stringify({
           filename: file.name,
           fileSize: file.size,
-          mimeType: file.type || 'video/mp4',
+          mimeType: resolvedMime,
           totalChunks,
           analysisConfig,
         }),
@@ -1115,6 +1117,9 @@ export function createResumableUploader(params: {
     );
     uploadId = initRes.uploadId ?? initRes.projectId;
     projectId = initRes.projectId;
+    if (projectId) {
+      registerLocalVideoFile(projectId, file);
+    }
     uploadedChunkSet.clear();
     inFlightChunkBytes.clear();
   };

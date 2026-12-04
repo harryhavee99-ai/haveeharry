@@ -351,6 +351,15 @@ export function CaptionStudioPage({
     return exportJobs.find((j) => j.projectId === project.id && j.clipId === sourceClip.id) ?? null;
   }, [exportJobs, project, sourceClip]);
 
+  const hasLocalUnsavedEdits = useMemo(() => {
+    if (!sourceClip) return false;
+    const styleDiff = JSON.stringify(style) !== JSON.stringify(sourceClip.captionStyle);
+    const segDiff =
+      editedSegments !== null &&
+      JSON.stringify(editedSegments) !== JSON.stringify(sourceClip.customSegments ?? null);
+    return styleDiff || segDiff || framingOverride !== null;
+  }, [style, sourceClip, editedSegments, framingOverride]);
+
   const handleTranscriptFileRead = async (file: File) => {
     try {
       const content = await file.text();
@@ -584,14 +593,6 @@ export function CaptionStudioPage({
   const isMp4Ready = Boolean(
     !isRenderingNow && (sourceClip.renderStatus === 'export_ready' || sourceClip.renderedVideoUrl)
   );
-
-  const hasLocalUnsavedEdits = useMemo(() => {
-    const styleDiff = JSON.stringify(style) !== JSON.stringify(sourceClip.captionStyle);
-    const segDiff =
-      editedSegments !== null &&
-      JSON.stringify(editedSegments) !== JSON.stringify(sourceClip.customSegments ?? null);
-    return styleDiff || segDiff || framingOverride !== null;
-  }, [style, sourceClip.captionStyle, editedSegments, sourceClip.customSegments, framingOverride]);
 
   const hasUnrenderedChanges = Boolean(
     hasLocalUnsavedEdits || sourceClip.editingStatus === 'edited' || !isMp4Ready

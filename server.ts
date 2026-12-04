@@ -52,7 +52,7 @@ import {
   resolveClipMp4Path,
   streamProjectClipsZip,
 } from './server/renderer.ts';
-import { isAudioFilenameOrMime, isAudioProject } from './shared/presets.ts';
+import { isAudioFilenameOrMime, isAudioProject, resolveMediaMimeType } from './shared/presets.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -722,7 +722,7 @@ async function createServer() {
       uploadId,
       name: path.basename(filename, ext),
       originalFilename: filename,
-      mimeType: mimeType || (isAudio ? 'audio/mpeg' : 'video/mp4'),
+      mimeType: resolveMediaMimeType(filename, mimeType),
       mediaType: isAudio ? 'audio' : 'video',
       status: 'uploading',
       uploadProgress: 0,
@@ -992,9 +992,12 @@ async function createServer() {
 
       if (isAudio) {
         project.mediaType = 'audio';
+        project.mimeType = resolveMediaMimeType(project.originalFilename, project.mimeType);
         meta.codec = 'audio_only';
         meta.width = 1080;
         meta.height = 1920;
+      } else {
+        project.mimeType = resolveMediaMimeType(project.originalFilename, project.mimeType);
       }
 
       // Remove temporary chunk files only after assembly, size check & FFprobe succeed

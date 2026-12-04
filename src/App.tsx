@@ -277,14 +277,13 @@ export default function App() {
   }, [activeProject?.id, activeProject?.status]);
 
   const handleProjectCreated = useCallback((project: ProjectRecord) => {
-    setProjects((prev) => [project, ...prev.filter((p) => p.id !== project.id)]);
+    const normalized = normalizeProject(project);
+    setProjects((prev) => [normalized, ...prev.filter((p) => p.id !== normalized.id)]);
     setActiveProjectId((curr) =>
-      !curr || activePageRef.current === 'upload' ? project.id : curr
+      !curr || activePageRef.current === 'upload' ? normalized.id : curr
     );
-    // If auto-analyze started immediately on upload completion while on UploadPage, open live AI Analysis
-    if (project.status === 'analyzing' && activePageRef.current === 'upload') {
-      uploadManager.dismissBanner();
-      setActivePage('analysis');
+    if (normalized.clips[0]?.id) {
+      setActiveClipId(normalized.clips[0].id);
     }
   }, []);
 
@@ -778,8 +777,11 @@ export default function App() {
           {activePage === 'upload' && (
             <UploadPage
               settings={settings}
+              projects={projects}
               onStartAnalysis={(projectId, cfg) => handleStartAnalysis(projectId, cfg, false)}
               onCreateTranscriptProject={handleCreateTranscriptProject}
+              onSaveClip={handleSaveClip}
+              onNavigate={setActivePage}
             />
           )}
 

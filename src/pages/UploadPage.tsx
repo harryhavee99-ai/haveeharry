@@ -29,8 +29,10 @@ import type {
   ClipRecord,
   FramingMode,
   MotionIntensity,
+  NavPage,
   ProcessingMode,
   ProjectRecord,
+  TranscriptSegment,
 } from '../../shared/types.ts';
 import {
   CAPTION_PRESETS,
@@ -40,11 +42,19 @@ import {
   isAudioProject,
 } from '../../shared/presets.ts';
 import { api } from '../lib/api.ts';
+import {
+  buildWordsForSegment,
+  formatJsonFromClip,
+  formatSrtFromSegments,
+  formatTxtFromSegments,
+  formatVttFromSegments,
+} from '../lib/browserFallback.ts';
 import { uploadManager, useUploadManager } from '../lib/uploadManager.ts';
-import { formatBytes, formatDurationHuman, formatTimestamp } from '../lib/format.ts';
+import { formatBytes, formatDurationHuman, formatTimestamp, isRtlText } from '../lib/format.ts';
 
 interface UploadPageProps {
   settings: AppSettings;
+  projects?: ProjectRecord[];
   onStartAnalysis: (projectId: string, config: AnalysisConfig) => Promise<void>;
   onCreateTranscriptProject?: (payload: {
     name?: string;
@@ -56,6 +66,8 @@ interface UploadPageProps {
     animation?: CaptionAnimation;
     targetDurationSeconds?: number;
   }) => Promise<{ project: ProjectRecord; clip: ClipRecord }>;
+  onSaveClip?: (projectId: string, clip: ClipRecord) => Promise<ClipRecord>;
+  onNavigate?: (page: NavPage) => void;
 }
 
 const BLOCKED_NON_MEDIA_EXTENSIONS = new Set([
@@ -82,7 +94,14 @@ const BLOCKED_NON_MEDIA_EXTENSIONS = new Set([
   '.svg',
 ]);
 
-export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProject }: UploadPageProps) {
+export function UploadPage({
+  settings,
+  projects,
+  onStartAnalysis,
+  onCreateTranscriptProject,
+  onSaveClip,
+  onNavigate,
+}: UploadPageProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const transcriptFileInputRef = useRef<HTMLInputElement | null>(null);
   const uploadState = useUploadManager();
@@ -96,12 +115,17 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
   const [localPreviewUrl, setLocalPreviewUrl] = useState<string | undefined>(undefined);
   const [repairingPreview, setRepairingPreview] = useState(false);
 
-  // Audio preview player state for uploaded standalone audio files
+  // Audio & Video preview player state for live synchronized captions
   const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
+  const videoPreviewRef = useRef<HTMLVideoElement | null>(null);
   const [audioPlaying, setAudioPlaying] = useState(false);
   const [audioCurrentTime, setAudioCurrentTime] = useState(0);
+  const [videoCurrentTime, setVideoCurrentTime] = useState(0);
   const [audioDuration, setAudioDuration] = useState(0);
   const [audioPlaybackRate, setAudioPlaybackRate] = useState(1);
+  const [editableSegments, setEditableSegments] = useState<TranscriptSegment[]>([]);
+  const [editingSegmentId, setEditingSegmentId] = useState<string | null>(null);
+  const [savingCaptions, setSavingCaptions] = useState(false);
 
   // Transcript-to-Animated-Captions Studio state
   const [transcriptTitle, setTranscriptTitle] = useState('SkaDoosh Animated Captions');
@@ -146,11 +170,15 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
     durationPreset === 'custom' ? Math.max(10, Math.min(600, customDurationSec)) : Number(durationPreset);
 
   const uploadInfo = uploadState.info;
-  const uploadedProject = uploadState.completedProject;
-  const displayError = localError || uploadState.error;
+  const rawUploadedProject = uploadState.completedProject;
+  const uploadedProject =
+    (rawUploadedProject && projects?.find((p) => p.id === rawUploadedProject.id)) ??
+    rawUploadedProject;
+  const displayError = localError || uploadState.error || uploadedProject?.errorMessage || null;
   const hasActiveUploadCard = Boolean(uploadState.fileName && uploadInfo && !uploadedProject);
   const isUploadingAudio = Boolean(uploadState.fileName && isAudioFilenameOrMime(uploadState.fileName));
   const isUploadedAudio = isAudioProject(uploadedProject);
+  const primaryClip = uploadedProject?.clips?.[0] ?? null;
 
   useEffect(() => {
     setPreviewError(false);
@@ -158,8 +186,129 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
     setLocalPreviewUrl(undefined);
     setAudioPlaying(false);
     setAudioCurrentTime(0);
+    setVideoCurrentTime(0);
     setAudioDuration(uploadedProject?.metadata?.duration || 0);
   }, [uploadedProject?.id, uploadedProject?.sourceUrl]);
+
+  useEffect(() => {
+    const segs =
+      primaryClip?.customSegments && primaryClip.customSegments.length > 0
+        ? primaryClip.customSegments
+        : uploadedProject?.transcript || [];
+    setEditableSegments(segs);
+  }, [uploadedProject?.id, uploadedProject?.updatedAt, primaryClip?.id, primaryClip?.updatedAt]);
+
+  const activePlaybackTime = isUploadedAudio ? audioCurrentTime : videoCurrentTime;
+  const activeCaptionSegment =
+    editableSegments.find(
+      (s) => activePlaybackTime >= s.start - 0.05 && activePlaybackTime <= s.end + 0.1
+    ) || null;
+
+  const seekMediaTo = (sec: number) => {
+    const safeSec = Math.max(0, sec);
+    if (isUploadedAudio && audioPreviewRef.current) {
+      audioPreviewRef.current.currentTime = safeSec;
+      setAudioCurrentTime(safeSec);
+      void audioPreviewRef.current.play().catch(() => {});
+    } else if (!isUploadedAudio && videoPreviewRef.current) {
+      videoPreviewRef.current.currentTime = safeSec;
+      setVideoCurrentTime(safeSec);
+      void videoPreviewRef.current.play().catch(() => {});
+    }
+  };
+
+  const handleUpdateSegmentInline = async (
+    segmentId: string,
+    patch: { start?: number; end?: number; text?: string }
+  ) => {
+    const nextSegments = editableSegments.map((seg) => {
+      if (seg.id !== segmentId) return seg;
+      const nextStart =
+        patch.start !== undefined && Number.isFinite(patch.start)
+          ? Math.max(0, Number(patch.start.toFixed(2)))
+          : seg.start;
+      const nextEnd =
+        patch.end !== undefined && Number.isFinite(patch.end)
+          ? Math.max(nextStart + 0.2, Number(patch.end.toFixed(2)))
+          : Math.max(nextStart + 0.2, seg.end);
+      const nextText = patch.text !== undefined ? patch.text : seg.text;
+      return {
+        ...seg,
+        start: nextStart,
+        end: nextEnd,
+        text: nextText,
+        words: buildWordsForSegment(nextText, nextStart, nextEnd),
+      };
+    });
+    setEditableSegments(nextSegments);
+
+    if (uploadedProject && primaryClip && onSaveClip) {
+      setSavingCaptions(true);
+      try {
+        await onSaveClip(uploadedProject.id, {
+          ...primaryClip,
+          customSegments: nextSegments,
+        });
+      } catch (err) {
+        console.error('[Caption Save Error]', err);
+      } finally {
+        setSavingCaptions(false);
+      }
+    }
+  };
+
+  const triggerDownloadFile = (content: string, filename: string, mimeType: string) => {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleDownloadCaptionFormat = (format: 'srt' | 'vtt' | 'txt' | 'json') => {
+    if (!uploadedProject || editableSegments.length === 0) return;
+    const baseName =
+      (uploadedProject.name || 'captions').replace(/[^a-zA-Z0-9-_]/g, '_') || 'captions';
+    const clipStart = primaryClip?.startTime || 0;
+    if (format === 'srt') {
+      triggerDownloadFile(
+        formatSrtFromSegments(editableSegments, clipStart),
+        `${baseName}.srt`,
+        'text/plain;charset=utf-8'
+      );
+    } else if (format === 'vtt') {
+      triggerDownloadFile(
+        formatVttFromSegments(editableSegments, clipStart),
+        `${baseName}.vtt`,
+        'text/vtt;charset=utf-8'
+      );
+    } else if (format === 'txt') {
+      triggerDownloadFile(
+        formatTxtFromSegments(editableSegments, clipStart, true),
+        `${baseName}.txt`,
+        'text/plain;charset=utf-8'
+      );
+    } else if (format === 'json') {
+      const dummyClip: ClipRecord =
+        primaryClip ||
+        ({
+          id: uploadedProject.id,
+          projectId: uploadedProject.id,
+          title: uploadedProject.name,
+          startTime: 0,
+          endTime: uploadedProject.metadata?.duration || 30,
+        } as ClipRecord);
+      triggerDownloadFile(
+        formatJsonFromClip(uploadedProject, dummyClip, editableSegments),
+        `${baseName}.json`,
+        'application/json;charset=utf-8'
+      );
+    }
+  };
 
   const handleEnsureUploadH264Preview = async (force = true) => {
     if (!uploadedProject || repairingPreview || isAudioProject(uploadedProject)) return;
@@ -377,9 +526,56 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
       </div>
 
       {displayError && (
-        <div className="flex items-start gap-3 p-4 rounded-xl bg-red-500/10 border border-red-500/30 text-sm text-red-200">
-          <AlertCircle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
-          <span>{displayError}</span>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-red-500/12 border border-red-500/40 text-sm text-red-100 shadow-lg">
+          <div className="flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-semibold text-red-100">
+                Transcription / Upload Error
+                {uploadedProject?.failedStage ? ` (${uploadedProject.failedStage})` : ''}
+              </div>
+              <p className="mt-0.5 text-red-200/95">{displayError}</p>
+            </div>
+          </div>
+          {uploadedProject && (
+            <button
+              type="button"
+              onClick={() => void handleAnalyze()}
+              disabled={startingAnalysis}
+              className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-red-500/25 hover:bg-red-500/35 border border-red-400/40 text-xs font-semibold text-white whitespace-nowrap shrink-0"
+            >
+              {startingAnalysis ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+              Retry Gemini Transcription
+            </button>
+          )}
+        </div>
+      )}
+
+      {uploadedProject?.status === 'analyzing' && (
+        <div className="p-4 rounded-xl bg-[#071A12] border border-[#10B981]/45 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <Loader2 className="w-5 h-5 text-[#F5C451] animate-spin shrink-0" />
+            <div>
+              <div className="text-sm font-semibold text-white">
+                {isUploadedAudio
+                  ? 'Transcribing audio & syncing timestamps with Gemini 2.5 Flash...'
+                  : 'Analyzing video track & generating time-synced captions with Gemini 2.5 Flash...'}
+              </div>
+              <div className="text-xs text-emerald-300/90 mt-0.5">
+                {uploadedProject.pipelineStages.find((s) => s.status === 'running')?.detail ||
+                  'Processing multimodal media stream and aligning phrase timestamps...'}
+              </div>
+            </div>
+          </div>
+          {onNavigate && (
+            <button
+              type="button"
+              onClick={() => onNavigate('analysis')}
+              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#0E1913] hover:bg-[#14251C] border border-[#D4AF37]/30 text-xs font-medium text-[#FEFCE8] whitespace-nowrap shrink-0"
+            >
+              View Pipeline Details
+            </button>
+          )}
         </div>
       )}
 
@@ -647,6 +843,54 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
                   )}
 
                   <div className="bg-gradient-to-b from-[#06120C] via-[#091A12] to-[#050A07] p-6 space-y-5">
+                    {/* Live Synchronized Caption Teleprompter Overlay for Audio Playback */}
+                    <div className="min-h-[84px] rounded-xl bg-[#040A07]/95 border border-[#D4AF37]/35 px-5 py-4 flex flex-col items-center justify-center text-center shadow-inner">
+                      {activeCaptionSegment ? (
+                        <div className="space-y-1.5">
+                          <div className="font-mono text-[10px] uppercase tracking-wider text-[#F5C451]">
+                            Live Synced Caption · {formatTimestamp(activeCaptionSegment.start)} –{' '}
+                            {formatTimestamp(activeCaptionSegment.end)}
+                          </div>
+                          <p
+                            dir={isRtlText(activeCaptionSegment.text) ? 'rtl' : 'ltr'}
+                            className="font-display text-base sm:text-lg font-bold text-white leading-snug"
+                          >
+                            {activeCaptionSegment.words && activeCaptionSegment.words.length > 0
+                              ? activeCaptionSegment.words.map((w) => {
+                                  const isWordActive =
+                                    audioCurrentTime >= w.start - 0.04 && audioCurrentTime <= w.end + 0.08;
+                                  return (
+                                    <span
+                                      key={w.id}
+                                      className={`inline-block mx-1 px-1 rounded transition-all duration-100 ${
+                                        isWordActive
+                                          ? 'bg-[#F5C451] text-[#050A07] scale-105 font-extrabold shadow-sm'
+                                          : 'text-white'
+                                      }`}
+                                    >
+                                      {w.word}
+                                    </span>
+                                  );
+                                })
+                              : activeCaptionSegment.text}
+                          </p>
+                        </div>
+                      ) : editableSegments.length > 0 ? (
+                        <div className="text-xs text-emerald-300/85">
+                          Press Play to watch {editableSegments.length} time-synced captions highlight live with the audio track ({formatTimestamp(audioCurrentTime)})
+                        </div>
+                      ) : uploadedProject.status === 'analyzing' ? (
+                        <div className="inline-flex items-center gap-2 text-xs text-[#F5C451]">
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Transcribing spoken audio &amp; locking phrase timestamps...</span>
+                        </div>
+                      ) : (
+                        <div className="text-xs text-zinc-400">
+                          Click &ldquo;Transcribe Audio &amp; Generate Time-Synced Captions&rdquo; to generate live synchronized captions.
+                        </div>
+                      )}
+                    </div>
+
                     {/* Animated Waveform Visualizer */}
                     <div
                       onClick={(e) => {
@@ -871,23 +1115,56 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
                   } bg-black rounded-lg overflow-hidden border border-white/[0.12] shadow-xl`}
                 >
                   {((!skipLocalBlob && uploadState.localObjectUrl) || localPreviewUrl || uploadedProject.sourceUrl) && !previewError ? (
-                    <video
-                      src={(!skipLocalBlob && uploadState.localObjectUrl) || localPreviewUrl || uploadedProject.sourceUrl}
-                      poster={uploadedProject.thumbnailUrl}
-                      controls
-                      playsInline
-                      preload="metadata"
-                      onError={() => {
-                        if (!skipLocalBlob && uploadState.localObjectUrl) {
-                          setSkipLocalBlob(true);
+                    <>
+                      <video
+                        ref={videoPreviewRef}
+                        src={(!skipLocalBlob && uploadState.localObjectUrl) || localPreviewUrl || uploadedProject.sourceUrl}
+                        poster={uploadedProject.thumbnailUrl}
+                        controls
+                        playsInline
+                        preload="metadata"
+                        onTimeUpdate={(e) => setVideoCurrentTime(e.currentTarget.currentTime)}
+                        onError={() => {
+                          if (!skipLocalBlob && uploadState.localObjectUrl) {
+                            setSkipLocalBlob(true);
+                            void handleEnsureUploadH264Preview(true);
+                            return;
+                          }
+                          setPreviewError(true);
                           void handleEnsureUploadH264Preview(true);
-                          return;
-                        }
-                        setPreviewError(true);
-                        void handleEnsureUploadH264Preview(true);
-                      }}
-                      className="w-full h-full object-contain"
-                    />
+                        }}
+                        className="w-full h-full object-contain"
+                      />
+                      {activeCaptionSegment && (
+                        <div className="pointer-events-none absolute inset-x-4 bottom-12 z-20 flex justify-center">
+                          <div
+                            dir={isRtlText(activeCaptionSegment.text) ? 'rtl' : 'ltr'}
+                            className="px-4 py-2 rounded-xl bg-black/85 border border-[#D4AF37]/50 text-center shadow-2xl max-w-[92%]"
+                          >
+                            <p className="font-display text-sm sm:text-base font-bold text-white leading-snug">
+                              {activeCaptionSegment.words && activeCaptionSegment.words.length > 0
+                                ? activeCaptionSegment.words.map((w) => {
+                                    const isWordActive =
+                                      videoCurrentTime >= w.start - 0.04 && videoCurrentTime <= w.end + 0.08;
+                                    return (
+                                      <span
+                                        key={w.id}
+                                        className={`inline-block mx-0.5 px-1 rounded ${
+                                          isWordActive
+                                            ? 'bg-[#F5C451] text-[#050A07] font-extrabold'
+                                            : 'text-white'
+                                        }`}
+                                      >
+                                        {w.word}
+                                      </span>
+                                    );
+                                  })
+                                : activeCaptionSegment.text}
+                            </p>
+                          </div>
+                        </div>
+                      )}
+                    </>
                   ) : (
                     <div className="w-full h-full flex items-center justify-center relative text-center p-4">
                       {uploadedProject.thumbnailUrl && (
@@ -987,6 +1264,149 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
             </div>
             );
           })()}
+
+          {/* Live Synchronized & Inline-Editable Captions List + One-Click Subtitle Exports (.SRT / .VTT / .TXT / .JSON) */}
+          {uploadedProject && (editableSegments.length > 0 || uploadedProject.status === 'ready') && (
+            <div className="rounded-xl studio-panel border border-[#10B981]/35 overflow-hidden">
+              <div className="p-4 bg-[#09140E] border-b border-[#D4AF37]/20 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <Captions className="w-4 h-4 text-[#F5C451]" />
+                    <h3 className="font-display text-sm font-semibold text-white">
+                      Generated Time-Synced Captions ({editableSegments.length} phrases)
+                    </h3>
+                    {savingCaptions && (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-emerald-300">
+                        <Loader2 className="w-3 h-3 animate-spin" /> Saving...
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Click any timestamp to seek playback · Edit caption text or start/end seconds inline before exporting
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(['srt', 'vtt', 'txt', 'json'] as const).map((fmt) => (
+                    <button
+                      key={fmt}
+                      type="button"
+                      disabled={editableSegments.length === 0}
+                      onClick={() => handleDownloadCaptionFormat(fmt)}
+                      className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg bg-[#0E1913] hover:bg-[#15261D] border border-[#D4AF37]/30 font-mono text-xs font-semibold text-[#F5C451] disabled:opacity-40"
+                    >
+                      <Download className="w-3 h-3 text-emerald-400" />.{fmt.toUpperCase()}
+                    </button>
+                  ))}
+                  {onNavigate && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('captions')}
+                      className="studio-btn-primary inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-xs font-semibold text-white"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-[#FEF3C7]" />
+                      Open Caption Studio
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {editableSegments.length === 0 ? (
+                <div className="p-6 text-center text-xs text-zinc-400">
+                  No spoken phrases were detected in this media track. Click &ldquo;Transcribe Audio &amp; Generate Time-Synced Captions&rdquo; to run Gemini transcription.
+                </div>
+              ) : (
+                <div className="max-h-[360px] overflow-y-auto divide-y divide-[#D4AF37]/10">
+                  {editableSegments.map((seg, idx) => {
+                    const isCurrent = activeCaptionSegment?.id === seg.id;
+                    const isEditing = editingSegmentId === seg.id;
+                    return (
+                      <div
+                        key={seg.id}
+                        className={`p-3.5 transition-colors flex flex-col sm:flex-row sm:items-center gap-3 ${
+                          isCurrent ? 'bg-[#059669]/20 border-l-2 border-l-[#F5C451]' : 'hover:bg-[#0C1711]'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => seekMediaTo(seg.start)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#08120C] hover:bg-[#112319] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] tabular-nums"
+                            title="Seek player to this caption"
+                          >
+                            <Play className="w-2.5 h-2.5 text-emerald-400" />
+                            #{idx + 1} · {formatTimestamp(seg.start)}
+                          </button>
+                          {isEditing ? (
+                            <div className="flex items-center gap-1 font-mono text-[11px] text-zinc-400">
+                              <input
+                                type="number"
+                                step={0.1}
+                                min={0}
+                                value={seg.start}
+                                onChange={(e) =>
+                                  void handleUpdateSegmentInline(seg.id, { start: Number(e.target.value) })
+                                }
+                                className="w-16 h-7 px-1.5 rounded bg-[#050A07] border border-[#D4AF37]/35 text-xs text-emerald-300 tabular-nums"
+                                aria-label="Start time in seconds"
+                              />
+                              <span>→</span>
+                              <input
+                                type="number"
+                                step={0.1}
+                                min={0}
+                                value={seg.end}
+                                onChange={(e) =>
+                                  void handleUpdateSegmentInline(seg.id, { end: Number(e.target.value) })
+                                }
+                                className="w-16 h-7 px-1.5 rounded bg-[#050A07] border border-[#D4AF37]/35 text-xs text-emerald-300 tabular-nums"
+                                aria-label="End time in seconds"
+                              />
+                              <span>s</span>
+                            </div>
+                          ) : (
+                            <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
+                              to {formatTimestamp(seg.end)}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex-1 min-w-0">
+                          {isEditing ? (
+                            <input
+                              type="text"
+                              dir={isRtlText(seg.text) ? 'rtl' : 'ltr'}
+                              value={seg.text}
+                              onChange={(e) =>
+                                void handleUpdateSegmentInline(seg.id, { text: e.target.value })
+                              }
+                              className="w-full h-8 px-2.5 rounded-lg bg-[#050A07] border border-[#10B981]/50 text-xs text-white focus:outline-none"
+                            />
+                          ) : (
+                            <p
+                              dir={isRtlText(seg.text) ? 'rtl' : 'ltr'}
+                              onClick={() => seekMediaTo(seg.start)}
+                              className="cursor-pointer text-sm text-zinc-100 leading-relaxed"
+                            >
+                              {seg.text}
+                            </p>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => setEditingSegmentId(isEditing ? null : seg.id)}
+                          className="self-end sm:self-center px-2.5 py-1 rounded-md bg-[#0E1913] hover:bg-[#15261D] border border-[#D4AF37]/20 text-[11px] font-medium text-zinc-300 shrink-0"
+                        >
+                          {isEditing ? 'Done' : 'Edit'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Right: Workflow Mode & AI Configuration */}

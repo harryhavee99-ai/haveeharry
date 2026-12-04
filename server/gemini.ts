@@ -11,7 +11,10 @@ import type {
   TranscriptSegment,
   WordTiming,
 } from '../shared/types.ts';
-import { DEFAULT_HOOK_SCORING_WEIGHTS } from '../shared/presets.ts';
+import {
+  DEFAULT_HOOK_SCORING_WEIGHTS,
+  resolveMediaMimeType,
+} from '../shared/presets.ts';
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -48,9 +51,10 @@ function getResolvedGeminiApiKey(): string | undefined {
 function getClient(apiVersion: 'v1beta' | 'v1' = 'v1beta'): GoogleGenAI {
   const apiKey = getResolvedGeminiApiKey();
   if (!apiKey) {
-    throw new Error(
-      'GEMINI_API_KEY is not configured. Please configure GEMINI_API_KEY (or VITE_GEMINI_API_KEY) in your Environment Variables to enable AI transcription and highlight selection.'
-    );
+    const errMsg =
+      'GEMINI_API_KEY is missing. Please configure GEMINI_API_KEY (or VITE_GEMINI_API_KEY) in your Environment Variables to enable AI audio & video transcription.';
+    console.error('[Gemini API Error]', errMsg);
+    throw new Error(errMsg);
   }
   return new GoogleGenAI({
     apiKey,
@@ -76,7 +80,7 @@ function parseJsonSafely<T>(rawText: string | undefined, fallback: T): T {
     .trim();
   try {
     return JSON.parse(cleaned) as T;
-  } catch {
+  } catch (parseErr) {
     // Attempt to extract first JSON object or array if model wrapped output in text
     const objStart = cleaned.indexOf('{');
     const arrStart = cleaned.indexOf('[');
@@ -86,10 +90,16 @@ function parseJsonSafely<T>(rawText: string | undefined, fallback: T): T {
       const endChar = cleaned[start] === '[' ? ']' : '}';
       const end = cleaned.lastIndexOf(endChar);
       if (end > start) {
-        return JSON.parse(cleaned.slice(start, end + 1)) as T;
+        try {
+          return JSON.parse(cleaned.slice(start, end + 1)) as T;
+        } catch (nestedErr) {
+          console.error('[Gemini JSON Parse Error] Failed to parse extracted JSON:', nestedErr, 'Raw response:', cleaned.slice(0, 500));
+          throw new Error(`Malformed JSON returned by Gemini API: ${nestedErr instanceof Error ? nestedErr.message : String(nestedErr)}`);
+        }
       }
     }
-    throw new Error('Malformed JSON returned by AI service.');
+    console.error('[Gemini JSON Parse Error] Failed to parse Gemini response as JSON:', parseErr, 'Raw response:', cleaned.slice(0, 500));
+    throw new Error('Malformed JSON returned by Gemini API.');
   }
 }
 
@@ -137,6 +147,10 @@ function isModelAvailable(modelName: string): boolean {
 
 function recordModelCooldown(modelName: string, err: unknown): void {
   const msg = err instanceof Error ? err.message : String(err);
+  if (msg.includes('404') || msg.includes('NOT_FOUND') || msg.includes('not found')) {
+    modelCooldownUntil.set(modelName, Date.now() + 600_000);
+    return;
+  }
   if (isDailyQuotaOrLongCooldownError(msg)) {
     const rawSecs = extractRawRetryDelaySeconds(msg) ?? 1800;
     const cooldownMs = Math.min(3_600_000, Math.max(300_000, Math.ceil(rawSecs * 1000)));
@@ -154,9 +168,9 @@ function recordModelCooldown(modelName: string, err: unknown): void {
   }
 }
 
-function getOrderedCandidateModels(
-  preferredModels: readonly ('gemini-3.1-flash-lite' | 'gemini-4-hydrogen')[]
-): ('gemini-3.1-flash-lite' | 'gemini-4-hydrogen')[] {
+function getOrderedCandidateModels<T extends string>(
+  preferredModels: readonly T[]
+): T[] {
   const available = preferredModels.filter((m) => isModelAvailable(m));
   const cooling = preferredModels.filter((m) => !isModelAvailable(m));
   return [...available, ...cooling];
@@ -660,268 +674,262 @@ export function parseTimestampedTranscriptLines(
   return segmentPlainTextIntoPhrases(rawText, chunkIndex, chunkOffsetSeconds, chunkDurationSeconds);
 }
 
+export interface StructuredCaptionItem {
+  startTime: number;
+  endTime: number;
+  text: string;
+}
+
 /**
- * Transcribes a single audio chunk using a resilient 3-tier Gemini audio pipeline
- * (gemini-3.5-transcribe -> gemini-3.1-flash-lite -> gemini-4-hydrogen)
- * with single-pass timestamp/phrase parsing and per-model quota cooldown awareness.
+ * Transcribes an audio or video file/chunk using Gemini multimodal capabilities:
+ * - Resolves exact MIME type (.mp3 -> 'audio/mp3', .m4a -> 'audio/mp4', .wav -> 'audio/wav', .mp4 -> 'video/mp4', etc.)
+ * - Files < 15MB: converted directly to Base64 and passed via inlineData: { data, mimeType }
+ * - Files >= 15MB: uploaded via ai.files.upload and polled until file.state === 'ACTIVE' before generateContent
+ * - Uses gemini-2.5-flash (with automatic fallback to gemini-3.1-flash-lite and gemini-4-hydrogen if 404/rate-limited)
+ *   with responseMimeType: 'application/json' and strict responseSchema [{ startTime: number, endTime: number, text: string }]
  */
 export async function transcribeAudioChunk(params: {
   audioPath: string;
+  mimeType?: string;
   chunkIndex: number;
   chunkOffsetSeconds: number;
   chunkDurationSeconds: number;
   language: string;
 }): Promise<ChunkTranscriptionResult> {
   const ai = getClient('v1beta');
-  const audioBuffer = fs.readFileSync(params.audioPath);
-  const base64Audio = audioBuffer.toString('base64');
+  if (!fs.existsSync(params.audioPath)) {
+    const errMsg = `Audio/video file not found at path: ${params.audioPath}`;
+    console.error('[Gemini Transcription Error]', errMsg);
+    throw new Error(errMsg);
+  }
 
+  const stat = fs.statSync(params.audioPath);
+  if (stat.size <= 0) {
+    const errMsg = `Audio/video file is empty (0 bytes): ${params.audioPath}`;
+    console.error('[Gemini Transcription Error]', errMsg);
+    throw new Error(errMsg);
+  }
+
+  const resolvedMimeType = resolveMediaMimeType(params.audioPath, params.mimeType);
+  const FIFTEEN_MB = 15 * 1024 * 1024;
   const languageDirective = buildLanguageDirective(params.language);
 
-  // Step 1: Fast single-pass speech-to-text via gemini-3.5-transcribe
-  let verbatimReference = '';
-  const canUseFastTranscribe =
-    params.chunkDurationSeconds <= 180 && isModelAvailable('gemini-3.5-transcribe');
+  let mediaPart:
+    | { inlineData: { data: string; mimeType: string } }
+    | { fileData: { fileUri: string; mimeType: string } };
+  let uploadedFileName: string | undefined;
 
-  if (canUseFastTranscribe) {
-    try {
-      const t0 = Date.now();
-      const transcribeRes = await withTimeout(
-        withRetry(
-          () =>
-            ai.models.generateContent({
-              model: 'gemini-3.5-transcribe',
-              contents: {
-                parts: [
-                  {
-                    inlineData: {
-                      mimeType: 'audio/mp3',
-                      data: base64Audio,
-                    },
-                  },
-                  {
-                    text: [
-                      languageDirective,
-                      `Audio duration is ${params.chunkDurationSeconds.toFixed(2)} seconds (0.00 to ${params.chunkDurationSeconds.toFixed(2)}).`,
-                      `CRITICAL SYNC RULE: Split speech into punchy, tight 3 to 5 word phrase segments (1.0 to 2.8 seconds each, max 5 words per line) at every natural breath pause.`,
-                      `Set the start timestamp to the EXACT tenth-of-a-second when the speaker's voice begins the first syllable (do NOT include leading silence).`,
-                      `Set the end timestamp to the EXACT tenth-of-a-second when the last syllable finishes (do NOT include trailing silence).`,
-                      `Add smart punctuation (?, !, ., ,) and proper capitalization. Format each spoken phrase on its own line with exact timestamps in seconds like:`,
-                      `[0.42 - 2.15] Speaker 1: Exact spoken words here.`,
-                      `Only transcribe words actually spoken in the audio. If there is silence or only music with no speech, respond with "[NO_SPEECH]".`,
-                    ].join('\n'),
-                  },
-                ],
-              },
-            }),
-          1,
-          { failFastOnQuotaOrDemand: true }
-        ),
-        32_000,
-        'gemini-3.5-transcribe'
-      );
-      verbatimReference = (transcribeRes.text ?? '').trim();
+  try {
+    if (stat.size < FIFTEEN_MB) {
+      const fileBuffer = fs.readFileSync(params.audioPath);
+      const base64String = fileBuffer.toString('base64');
+      mediaPart = {
+        inlineData: {
+          data: base64String,
+          mimeType: resolvedMimeType,
+        },
+      };
+    } else {
       console.log(
-        `[Gemini] gemini-3.5-transcribe chunk ${params.chunkIndex} finished in ${Date.now() - t0}ms (${verbatimReference.length} chars)`
+        `[Gemini] File size (${(stat.size / (1024 * 1024)).toFixed(2)} MB) >= 15MB — uploading via Gemini Files API (mimeType: ${resolvedMimeType})...`
       );
-    } catch (err) {
-      recordModelCooldown('gemini-3.5-transcribe', err);
-      console.log(
-        `[Gemini] Routing chunk ${params.chunkIndex} transcription to fallback audio aligner.`
-      );
-    }
-  }
+      const uploaded = await ai.files.upload({
+        file: params.audioPath,
+        config: {
+          mimeType: resolvedMimeType,
+        },
+      });
+      if (!uploaded.name) {
+        throw new Error('Gemini Files API upload did not return a file resource name.');
+      }
+      uploadedFileName = uploaded.name;
 
-  if (verbatimReference === '[NO_SPEECH]' || /^\[?NO[_\s]SPEECH\]?$/i.test(verbatimReference)) {
-    return { detectedLanguage: params.language === 'auto' ? 'en' : params.language, segments: [] };
-  }
-
-  // Fast path: if gemini-3.5-transcribe returned text (with OR without timestamp brackets),
-  // parseTimestampedTranscriptLines handles both timestamped lines and plain text phrase segmentation,
-  // avoiding a duplicate base64 audio call!
-  if (verbatimReference) {
-    const directSegments = parseTimestampedTranscriptLines(
-      verbatimReference,
-      params.chunkIndex,
-      params.chunkOffsetSeconds,
-      params.chunkDurationSeconds
-    );
-    if (directSegments.length > 0) {
-      if (
-        (params.language === 'hinglish' || params.language === 'roman_ur') &&
-        directSegments.some((s) => /[\u0600-\u06FF\u0900-\u097F]/.test(s.text))
-      ) {
-        try {
-          const translitRes = await withTimeout(
-            ai.models.generateContent({
-              model: 'gemini-3.1-flash-lite',
-              contents: [
-                languageDirective,
-                'Convert each numbered line below into clean Latin/Roman script (preserving the exact line numbers and meaning, one line per number):',
-                directSegments.map((s, i) => `${i + 1}. ${s.text}`).join('\n'),
-              ].join('\n\n'),
-            }),
-            15_000,
-            'transliterate-script'
-          );
-          const tLines = (translitRes.text ?? '')
-            .split('\n')
-            .map((l) => l.replace(/^\d+[.)]\s*/, '').trim())
-            .filter(Boolean);
-          if (tLines.length === directSegments.length) {
-            for (let i = 0; i < directSegments.length; i++) {
-              directSegments[i].text = tLines[i];
-              directSegments[i].words = buildWordTimings(tLines[i], directSegments[i].start, directSegments[i].end);
-            }
-          }
-        } catch {
-          // Keep original directSegments if transliteration helper fails
+      let activeFile = uploaded;
+      const pollStart = Date.now();
+      while (activeFile.state && activeFile.state !== 'ACTIVE') {
+        if (activeFile.state === 'FAILED') {
+          throw new Error(`Gemini Files API processing failed for file ${uploaded.name} (mimeType: ${resolvedMimeType}).`);
         }
+        if (Date.now() - pollStart > 90_000) {
+          throw new Error('Timed out waiting for uploaded media file to reach ACTIVE state in Gemini Files API.');
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+        activeFile = await ai.files.get({ name: uploaded.name });
       }
 
-      return {
-        detectedLanguage: params.language === 'auto' ? 'en' : params.language,
-        segments: directSegments,
-      };
-    }
-  }
-
-  // Step 2: Structured timestamped alignment preferring gemini-3.1-flash-lite (high quota & low latency)
-  // with automatic cooldown-aware fallback to gemini-4-hydrogen
-  const prompt = [
-    `You are a frame-accurate speech-to-text forced timestamp aligner.`,
-    `This audio chunk is ${params.chunkDurationSeconds.toFixed(2)} seconds long (local timestamps from 0.00 to ${params.chunkDurationSeconds.toFixed(2)} seconds).`,
-    languageDirective,
-    'Transcribe only words genuinely spoken in the audio. NEVER invent or hallucinate speech.',
-    `CRITICAL VOICEOVER SYNC RULES:`,
-    `1. Break speech into punchy, tight breath-group phrases of 1.0 to 2.8 seconds each (3 to 5 words per segment). Whenever the speaker pauses for breath (>0.16s), end the current segment and start a new segment after the pause.`,
-    `2. Set "start" to the exact moment the first syllable of the phrase becomes audible (NEVER start at 0.0 if there is leading music/silence before the voiceover starts).`,
-    `3. Set "end" to the exact moment the final syllable of the phrase stops (NEVER stretch "end" across trailing silence).`,
-    `4. Apply smart punctuation (?, !, ., ,) and clean sentence capitalization.`,
-    `If there is no spoken dialogue in this audio chunk, return an empty segments array.`,
-  ].join('\n\n');
-
-  const responseSchema = {
-    type: Type.OBJECT,
-    properties: {
-      detectedLanguage: {
-        type: Type.STRING,
-        description: 'ISO language code or name of the spoken audio.',
-      },
-      segments: {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            start: { type: Type.NUMBER, description: 'Start time in seconds relative to chunk start' },
-            end: { type: Type.NUMBER, description: 'End time in seconds relative to chunk start' },
-            speaker: { type: Type.STRING, description: 'Speaker label such as Speaker 1' },
-            text: { type: Type.STRING, description: 'Exact spoken words with punctuation' },
-          },
-          required: ['start', 'end', 'speaker', 'text'],
+      if (!activeFile.uri) {
+        throw new Error('Gemini Files API did not return a valid fileUri after becoming ACTIVE.');
+      }
+      mediaPart = {
+        fileData: {
+          fileUri: activeFile.uri,
+          mimeType: activeFile.mimeType || resolvedMimeType,
         },
-      },
-    },
-    required: ['detectedLanguage', 'segments'],
-  };
+      };
+    }
 
-  let parsed: {
-    detectedLanguage?: string;
-    segments?: Array<{ start: number; end: number; speaker: string; text: string }>;
-  } | null = null;
+    const prompt = [
+      'Listen carefully to the entire audio/video track from start to finish. Transcribe all spoken dialogue accurately in the original language spoken (such as English, Urdu, Roman Urdu, or Hindi) with exact startTime and endTime in seconds for every phrase.',
+      `This media track is ${params.chunkDurationSeconds.toFixed(2)} seconds long (timestamps must be between 0.00 and ${params.chunkDurationSeconds.toFixed(2)} seconds).`,
+      languageDirective,
+      'CRITICAL VOICEOVER SYNC RULES:',
+      '1. Break speech into punchy, tight breath-group phrases of 1.0 to 2.8 seconds each (3 to 5 words per phrase). Whenever the speaker pauses for breath, end the current phrase and start a new phrase after the pause.',
+      '2. Set "startTime" to the exact moment the first syllable of the phrase becomes audible (do NOT include leading silence or background music).',
+      '3. Set "endTime" to the exact moment the final syllable of the phrase finishes (do NOT stretch endTime across trailing silence).',
+      '4. Apply smart punctuation (?, !, ., ,) and clean sentence capitalization.',
+      'If there is no spoken dialogue in this track, return an empty JSON array [].',
+    ].join('\n\n');
 
-  const candidateModels = getOrderedCandidateModels(['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
-  let lastModelErr: unknown = null;
-
-  for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
-    const modelName = candidateModels[mIdx];
-    const hasNextFallback = mIdx < candidateModels.length - 1;
-    try {
-      const t1 = Date.now();
-      parsed = await withTimeout(
-        withRetry(
-          async () => {
-            const alignedRes = await ai.models.generateContent({
-              model: modelName,
-              contents: {
-                parts: [
-                  {
-                    inlineData: {
-                      mimeType: 'audio/mp3',
-                      data: base64Audio,
-                    },
-                  },
-                  { text: prompt },
-                ],
-              },
-              config: {
-                ...(modelName === 'gemini-4-hydrogen'
-                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                  : {}),
-                responseMimeType: 'application/json',
-                responseSchema,
-              },
-            });
-
-            return parseJsonSafely<{
-              detectedLanguage?: string;
-              segments?: Array<{ start: number; end: number; speaker: string; text: string }>;
-            }>(alignedRes.text, {
-              detectedLanguage: params.language === 'auto' ? 'en' : params.language,
-              segments: [],
-            });
+    const responseSchema = {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          startTime: {
+            type: Type.NUMBER,
+            description: 'Exact start timestamp in seconds for this spoken phrase',
           },
-          hasNextFallback ? 1 : 2,
-          { failFastOnQuotaOrDemand: hasNextFallback }
-        ),
-        35_000,
-        `${modelName}-transcribe`
-      );
-      console.log(
-        `[Gemini] ${modelName} alignment chunk ${params.chunkIndex} finished in ${Date.now() - t1}ms (${parsed?.segments?.length ?? 0} segs)`
-      );
-      break;
-    } catch (err) {
-      lastModelErr = err;
-      recordModelCooldown(modelName, err);
-      console.log(
-        `[Gemini] Switching chunk ${params.chunkIndex} from ${modelName} to next available model...`
-      );
+          endTime: {
+            type: Type.NUMBER,
+            description: 'Exact end timestamp in seconds for this spoken phrase',
+          },
+          text: {
+            type: Type.STRING,
+            description: 'Transcribed spoken dialogue phrase in the original spoken language',
+          },
+        },
+        required: ['startTime', 'endTime', 'text'],
+      },
+    };
+
+    const candidateModels = getOrderedCandidateModels([
+      'gemini-2.5-flash',
+      'gemini-3.1-flash-lite',
+      'gemini-4-hydrogen',
+    ] as const);
+
+    let parsedItems: StructuredCaptionItem[] | null = null;
+    let lastModelErr: unknown = null;
+
+    for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
+      const modelName = candidateModels[mIdx];
+      const hasNextFallback = mIdx < candidateModels.length - 1;
+      try {
+        const t1 = Date.now();
+        parsedItems = await withTimeout(
+          withRetry(
+            async () => {
+              const alignedRes = await ai.models.generateContent({
+                model: modelName,
+                contents: [mediaPart, { text: prompt }],
+                config: {
+                  ...(modelName === 'gemini-4-hydrogen'
+                    ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                    : {}),
+                  responseMimeType: 'application/json',
+                  responseSchema,
+                },
+              });
+
+              const rawParsed = parseJsonSafely<unknown>(alignedRes.text, []);
+              if (Array.isArray(rawParsed)) {
+                return rawParsed as StructuredCaptionItem[];
+              }
+              if (
+                rawParsed &&
+                typeof rawParsed === 'object' &&
+                'segments' in rawParsed &&
+                Array.isArray((rawParsed as { segments: unknown[] }).segments)
+              ) {
+                return (
+                  rawParsed as {
+                    segments: Array<{ startTime?: number; start?: number; endTime?: number; end?: number; text?: string }>;
+                  }
+                ).segments.map((s) => ({
+                  startTime: Number(s.startTime ?? s.start ?? 0),
+                  endTime: Number(s.endTime ?? s.end ?? 0),
+                  text: String(s.text ?? ''),
+                }));
+              }
+              throw new Error(`Unexpected JSON structure returned by ${modelName} (expected array of caption objects).`);
+            },
+            hasNextFallback ? 1 : 2,
+            { failFastOnQuotaOrDemand: hasNextFallback }
+          ),
+          45_000,
+          `${modelName}-transcribe`
+        );
+        console.log(
+          `[Gemini] ${modelName} transcription chunk ${params.chunkIndex} (${resolvedMimeType}) finished in ${Date.now() - t1}ms (${parsedItems?.length ?? 0} phrases)`
+        );
+        break;
+      } catch (err) {
+        lastModelErr = err;
+        recordModelCooldown(modelName, err);
+        console.error(
+          `[Gemini Transcription Error] Model ${modelName} failed on chunk ${params.chunkIndex} (mimeType: ${resolvedMimeType}):`,
+          err instanceof Error ? err.message : err
+        );
+        if (hasNextFallback) {
+          console.log(
+            `[Gemini] Retrying chunk ${params.chunkIndex} with next model (${candidateModels[mIdx + 1]})...`
+          );
+        }
+      }
+    }
+
+    if (!parsedItems) {
+      const errMsg =
+        lastModelErr instanceof Error
+          ? lastModelErr.message
+          : 'Gemini API failed to transcribe audio/video track.';
+      console.error('[Gemini Transcription Fatal Error]', errMsg, lastModelErr);
+      throw new Error(errMsg);
+    }
+
+    const rawSegments: TranscriptSegment[] = parsedItems
+      .filter((s) => s && typeof s.text === 'string' && s.text.trim().length > 0 && s.text.trim() !== '[NO_SPEECH]')
+      .map((s) => {
+        const rawStart = Number(s.startTime);
+        const rawEnd = Number(s.endTime);
+        const localStart = Math.max(
+          0,
+          Math.min(params.chunkDurationSeconds - 0.1, Number.isFinite(rawStart) ? rawStart : 0)
+        );
+        const localEnd = Math.max(
+          localStart + 0.22,
+          Math.min(
+            params.chunkDurationSeconds,
+            Number.isFinite(rawEnd) && rawEnd > localStart ? rawEnd : localStart + 2
+          )
+        );
+        const absStart = Number((params.chunkOffsetSeconds + localStart).toFixed(3));
+        const absEnd = Number((params.chunkOffsetSeconds + localEnd).toFixed(3));
+        const cleanText = smartFormatCaptionText(s.text.trim());
+        return {
+          id: uuidv4(),
+          start: absStart,
+          end: absEnd,
+          speaker: 'Speaker 1',
+          text: cleanText,
+          words: buildWordTimings(cleanText, absStart, absEnd),
+          chunkIndex: params.chunkIndex,
+        };
+      });
+
+    return {
+      detectedLanguage: params.language === 'auto' ? 'auto' : params.language,
+      segments: splitLongSegmentsIntoShortPhrases(rawSegments, 5),
+    };
+  } finally {
+    if (uploadedFileName) {
+      try {
+        await ai.files.delete({ name: uploadedFileName });
+      } catch (cleanupErr) {
+        console.error('[Gemini Files Cleanup Warning] Could not delete temporary uploaded file:', cleanupErr);
+      }
     }
   }
-
-  if (!parsed) {
-    throw lastModelErr instanceof Error
-      ? lastModelErr
-      : new Error('All transcription models were temporarily busy or rate-limited.');
-  }
-
-  const rawSegments: TranscriptSegment[] = (parsed.segments ?? [])
-    .filter((s) => s.text && s.text.trim().length > 0 && s.text.trim() !== '[NO_SPEECH]')
-    .map((s) => {
-      const localStart = Math.max(0, Math.min(params.chunkDurationSeconds - 0.1, Number(s.start) || 0));
-      const localEnd = Math.max(
-        localStart + 0.22,
-        Math.min(params.chunkDurationSeconds, Number(s.end) || localStart + 2)
-      );
-      const absStart = Number((params.chunkOffsetSeconds + localStart).toFixed(3));
-      const absEnd = Number((params.chunkOffsetSeconds + localEnd).toFixed(3));
-      const cleanText = smartFormatCaptionText(s.text.trim());
-      return {
-        id: uuidv4(),
-        start: absStart,
-        end: absEnd,
-        speaker: (s.speaker || 'Speaker 1').trim(),
-        text: cleanText,
-        words: buildWordTimings(cleanText, absStart, absEnd),
-        chunkIndex: params.chunkIndex,
-      };
-    });
-
-  return {
-    detectedLanguage: parsed.detectedLanguage || (params.language === 'auto' ? 'en' : params.language),
-    segments: splitLongSegmentsIntoShortPhrases(rawSegments, 5),
-  };
 }
 
 /**

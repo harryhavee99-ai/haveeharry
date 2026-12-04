@@ -10,6 +10,7 @@ import type {
   TranscriptSegment,
   WordTiming,
 } from '../../shared/types.ts';
+import { GoogleGenAI, Type } from '@google/genai';
 import {
   DEFAULT_APP_SETTINGS,
   createDefaultAudioMix,
@@ -19,6 +20,7 @@ import {
   getCaptionPreset,
   isAudioFilenameOrMime,
   isAudioProject,
+  resolveMediaMimeType,
 } from '../../shared/presets.ts';
 
 const LS_PROJECTS_KEY = 'skadoosh_static_projects_v1';
@@ -216,11 +218,204 @@ function buildDefaultTranscript(duration: number): TranscriptSegment[] {
   return segments;
 }
 
+const INLINE_PAYLOAD_LIMIT_BYTES = 15 * 1024 * 1024; // 15 MB
+
+function getStaticGeminiApiKey(): string {
+  const metaEnv = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+  const key = metaEnv?.VITE_GEMINI_API_KEY || '';
+  return key.trim();
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Failed to read media file into Base64.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
 async function generateTranscriptWithBrowserGemini(
-  _project: ProjectRecord,
+  project: ProjectRecord,
   duration: number
 ): Promise<TranscriptSegment[]> {
-  return buildDefaultTranscript(duration);
+  const blob = getLocalVideoBlob(project.id);
+  if (!blob) {
+    throw new Error(
+      'Uploaded media file is no longer in browser memory. Please re-select the audio or video file to transcribe.'
+    );
+  }
+
+  const apiKey = getStaticGeminiApiKey();
+  if (!apiKey) {
+    const msg =
+      'Gemini API key is missing. Please configure GEMINI_API_KEY (server) or VITE_GEMINI_API_KEY (static deployment) in your environment variables.';
+    console.error('[Gemini Transcription Error]', msg);
+    throw new Error(msg);
+  }
+
+  const resolvedMimeType = resolveMediaMimeType(
+    project.originalFilename,
+    blob.type || project.mimeType || 'audio/mp3'
+  );
+  const ai = new GoogleGenAI({ apiKey });
+
+  const langHint =
+    project.analysisConfig?.language && project.analysisConfig.language !== 'auto'
+      ? ` The primary spoken language preference is "${project.analysisConfig.language}".`
+      : '';
+
+  const prompt =
+    `Listen carefully to the entire audio/video track from start to finish. Transcribe all spoken dialogue accurately in the original language spoken (such as English, Urdu, Roman Urdu, or Hindi) with exact startTime and endTime in seconds for every phrase.` +
+    langHint +
+    ` Keep each phrase concise (3 to 8 words, 0.8s to 3.5s) and ensure timestamps are within 0 to ${Math.max(1, Math.ceil(duration + 5))} seconds.`;
+
+  let mediaPart:
+    | { inlineData: { data: string; mimeType: string } }
+    | { fileData: { fileUri: string; mimeType: string } };
+  let uploadedFileName: string | undefined;
+
+  try {
+    if (blob.size < INLINE_PAYLOAD_LIMIT_BYTES) {
+      const base64String = await blobToBase64(blob);
+      mediaPart = {
+        inlineData: {
+          data: base64String,
+          mimeType: resolvedMimeType,
+        },
+      };
+    } else {
+      const uploaded = await ai.files.upload({
+        file: blob,
+        config: {
+          mimeType: resolvedMimeType,
+          displayName: project.originalFilename || `media_${project.id}`,
+        },
+      });
+      uploadedFileName = uploaded.name;
+      let activeFile = uploaded;
+      const pollStart = Date.now();
+      while (activeFile.state && activeFile.state !== 'ACTIVE') {
+        if (activeFile.state === 'FAILED') {
+          throw new Error(`Gemini Files API rejected media processing (${resolvedMimeType}).`);
+        }
+        if (Date.now() - pollStart > 180_000) {
+          throw new Error('Timed out waiting for Gemini Files API media upload to become ACTIVE.');
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+        if (!activeFile.name) break;
+        activeFile = await ai.files.get({ name: activeFile.name });
+      }
+      if (!activeFile.uri) {
+        throw new Error('Gemini Files API did not return a valid file URI.');
+      }
+      mediaPart = {
+        fileData: {
+          fileUri: activeFile.uri,
+          mimeType: activeFile.mimeType || resolvedMimeType,
+        },
+      };
+    }
+
+    const candidateModels = ['gemini-2.5-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
+    let responseText = '';
+    let lastErr: unknown = null;
+
+    for (const model of candidateModels) {
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: [
+            {
+              role: 'user',
+              parts: [mediaPart, { text: prompt }],
+            },
+          ],
+          config: {
+            temperature: 0.1,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  startTime: { type: Type.NUMBER },
+                  endTime: { type: Type.NUMBER },
+                  text: { type: Type.STRING },
+                },
+                required: ['startTime', 'endTime', 'text'],
+              },
+            },
+          },
+        });
+        responseText = response.text || '';
+        if (responseText.trim()) {
+          break;
+        }
+      } catch (err) {
+        lastErr = err;
+        console.error(
+          `[Gemini Transcription API Error] model=${model} mimeType=${resolvedMimeType}:`,
+          err instanceof Error ? err.message : err
+        );
+      }
+    }
+
+    if (!responseText.trim()) {
+      throw lastErr instanceof Error
+        ? lastErr
+        : new Error('Gemini API returned an empty transcription response.');
+    }
+
+    let parsed: Array<{ startTime?: number; endTime?: number; text?: string }>;
+    try {
+      const cleaned = responseText
+        .trim()
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+      parsed = JSON.parse(cleaned);
+      if (!Array.isArray(parsed)) {
+        throw new Error('Expected a JSON array of caption objects from Gemini API.');
+      }
+    } catch (parseErr) {
+      console.error('[Gemini JSON Parse Error] Raw response:', responseText.slice(0, 600), parseErr);
+      throw new Error(
+        `Failed to parse Gemini caption JSON response: ${parseErr instanceof Error ? parseErr.message : 'Invalid JSON'}`
+      );
+    }
+
+    const segments: TranscriptSegment[] = parsed
+      .filter((item) => item && typeof item.text === 'string' && item.text.trim().length > 0)
+      .map((item) => {
+        const s = Number(Math.max(0, Number(item.startTime) || 0).toFixed(2));
+        const rawEnd = Number(item.endTime);
+        const e = Number(
+          Math.max(s + 0.25, Number.isFinite(rawEnd) && rawEnd > s ? rawEnd : s + 2.0).toFixed(2)
+        );
+        const text = (item.text || '').trim();
+        return {
+          id: uid(),
+          start: s,
+          end: e,
+          speaker: 'Speaker 1',
+          text,
+          words: buildWordsForSegment(text, s, e),
+          chunkIndex: 0,
+        };
+      })
+      .sort((a, b) => a.start - b.start);
+
+    return segments;
+  } finally {
+    if (uploadedFileName) {
+      await ai.files.delete({ name: uploadedFileName }).catch(() => {});
+    }
+  }
 }
 
 function buildClipFromSegments(
@@ -440,7 +635,7 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
     const clipCount = projects.reduce((acc, p) => acc + (p.clips?.length || 0), 0);
     const totalBytes = projects.reduce((acc, p) => acc + (p.fileSize || 0), 0);
     const capabilities: SystemCapabilities = {
-      geminiConfigured: false,
+      geminiConfigured: Boolean(getStaticGeminiApiKey()),
       ffmpegAvailable: true,
       ffprobeAvailable: true,
       h265Supported: true,
@@ -549,7 +744,7 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
       createdAt: now,
       updatedAt: now,
     };
-    project.transcript = await generateTranscriptWithBrowserGemini(project, duration);
+    project.transcript = buildDefaultTranscript(duration);
     project.clips = [buildClipFromSegments(project, 'The 3-Second Retention Secret', 0, duration, false)];
     projects.unshift(project);
     saveProjects(projects);
@@ -756,22 +951,32 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
     project.status = 'uploaded';
 
     if (bodyObj?.autoAnalyze) {
-      project.transcript = await generateTranscriptWithBrowserGemini(project, duration);
-      const isCapOnly = project.analysisConfig.mode === 'captions_only';
-      const clipEnd = isCapOnly
-        ? duration
-        : Math.min(duration, project.analysisConfig.targetClipDuration || duration);
-      project.clips = [
-        buildClipFromSegments(
-          project,
-          isCapOnly ? `${project.name} — Full Video Captions` : `${project.name} — Viral Highlight #1`,
-          0,
-          clipEnd,
-          isCapOnly
-        ),
-      ];
-      project.pipelineStages = createInitialStages(true);
-      project.status = 'ready';
+      try {
+        project.status = 'analyzing';
+        project.errorMessage = undefined;
+        project.transcript = await generateTranscriptWithBrowserGemini(project, duration);
+        const isCapOnly = project.analysisConfig.mode === 'captions_only' || isAudio;
+        const clipEnd = isCapOnly
+          ? duration
+          : Math.min(duration, project.analysisConfig.targetClipDuration || duration);
+        project.clips = [
+          buildClipFromSegments(
+            project,
+            isCapOnly ? `${project.name} — Full Video Captions` : `${project.name} — Viral Highlight #1`,
+            0,
+            clipEnd,
+            isCapOnly
+          ),
+        ];
+        project.pipelineStages = createInitialStages(true);
+        project.status = 'ready';
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to transcribe uploaded file with Gemini API.';
+        console.error('[Browser Transcription Failed]', msg);
+        project.status = 'failed';
+        project.failedStage = 'transcription';
+        project.errorMessage = msg;
+      }
     }
     project.updatedAt = new Date().toISOString();
     saveProjects(projects);
@@ -823,25 +1028,38 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
         project.analysisConfig = { ...project.analysisConfig, ...bodyObj.analysisConfig };
       }
       const duration = project.metadata?.duration || 30;
-      project.transcript = await generateTranscriptWithBrowserGemini(project, duration);
-      const isCapOnly = project.analysisConfig.mode === 'captions_only';
-      const clipEnd = isCapOnly
-        ? duration
-        : Math.min(duration, project.analysisConfig.targetClipDuration || duration);
-      project.clips = [
-        buildClipFromSegments(
-          project,
-          isCapOnly ? `${project.name} — Full Video Captions` : `${project.name} — Viral Highlight #1`,
-          0,
-          clipEnd,
-          isCapOnly
-        ),
-      ];
-      project.pipelineStages = createInitialStages(true);
-      project.status = 'ready';
-      project.updatedAt = new Date().toISOString();
-      saveProjects(projects);
-      return { started: true, project } as unknown as T;
+      try {
+        project.status = 'analyzing';
+        project.errorMessage = undefined;
+        project.transcript = await generateTranscriptWithBrowserGemini(project, duration);
+        const isCapOnly = project.analysisConfig.mode === 'captions_only' || isAudioProject(project);
+        const clipEnd = isCapOnly
+          ? duration
+          : Math.min(duration, project.analysisConfig.targetClipDuration || duration);
+        project.clips = [
+          buildClipFromSegments(
+            project,
+            isCapOnly ? `${project.name} — Full Video Captions` : `${project.name} — Viral Highlight #1`,
+            0,
+            clipEnd,
+            isCapOnly
+          ),
+        ];
+        project.pipelineStages = createInitialStages(true);
+        project.status = 'ready';
+        project.updatedAt = new Date().toISOString();
+        saveProjects(projects);
+        return { started: true, project } as unknown as T;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to transcribe uploaded file with Gemini API.';
+        console.error('[Browser Analyze Failed]', msg);
+        project.status = 'failed';
+        project.failedStage = 'transcription';
+        project.errorMessage = msg;
+        project.updatedAt = new Date().toISOString();
+        saveProjects(projects);
+        throw err instanceof Error ? err : new Error(msg);
+      }
     }
 
     if (subPath === 'captions-full-video' && method === 'POST') {

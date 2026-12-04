@@ -46,6 +46,87 @@ export function isAudioProject(project?: ProjectRecord | null): boolean {
   return isAudioFilenameOrMime(project.originalFilename, project.mimeType);
 }
 
+/**
+ * Resolves and normalizes a Gemini-compatible MIME type from filename extension and/or raw file.type.
+ * Ensures .mp3 maps to 'audio/mp3', .m4a maps to 'audio/mp4', .wav to 'audio/wav', .ogg to 'audio/ogg',
+ * .aac to 'audio/aac', and video formats map to 'video/mp4', 'video/webm', 'video/quicktime', etc.
+ */
+export function resolveMediaMimeType(filename?: string, rawMimeType?: string): string {
+  const cleanMime = (rawMimeType || '').toLowerCase().split(';')[0].trim();
+  const lowerName = (filename || '').toLowerCase().trim();
+  const dotIdx = lowerName.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? lowerName.slice(dotIdx) : '';
+
+  const extMimeMap: Record<string, string> = {
+    '.mp3': 'audio/mp3',
+    '.m4a': 'audio/mp4',
+    '.wav': 'audio/wav',
+    '.ogg': 'audio/ogg',
+    '.oga': 'audio/ogg',
+    '.opus': 'audio/ogg',
+    '.aac': 'audio/aac',
+    '.flac': 'audio/flac',
+    '.aiff': 'audio/aiff',
+    '.aif': 'audio/aiff',
+    '.wma': 'audio/x-ms-wma',
+    '.amr': 'audio/amr',
+    '.mp4': 'video/mp4',
+    '.m4v': 'video/mp4',
+    '.webm': 'video/webm',
+    '.mov': 'video/quicktime',
+    '.mkv': 'video/x-matroska',
+    '.avi': 'video/x-msvideo',
+    '.mpeg': 'video/mpeg',
+    '.mpg': 'video/mpeg',
+    '.3gp': 'video/3gpp',
+    '.flv': 'video/x-flv',
+    '.wmv': 'video/x-ms-wmv',
+    '.ts': 'video/mp2t',
+    '.mts': 'video/mp2t',
+    '.m2ts': 'video/mp2t',
+    '.ogv': 'video/ogg',
+  };
+
+  // Normalize browser quirks in cleanMime first
+  if (cleanMime === 'audio/mpeg' || cleanMime === 'audio/mp3' || cleanMime === 'audio/x-mp3') {
+    return 'audio/mp3';
+  }
+  if (cleanMime === 'audio/m4a' || cleanMime === 'audio/x-m4a' || cleanMime === 'audio/mp4') {
+    return 'audio/mp4';
+  }
+  if (cleanMime === 'audio/wav' || cleanMime === 'audio/x-wav' || cleanMime === 'audio/wave') {
+    return 'audio/wav';
+  }
+  if (cleanMime === 'audio/aac' || cleanMime === 'audio/x-aac') {
+    return 'audio/aac';
+  }
+  if (cleanMime === 'audio/ogg' || cleanMime === 'application/ogg') {
+    return ext === '.ogv' ? 'video/ogg' : 'audio/ogg';
+  }
+  if (cleanMime === 'audio/flac' || cleanMime === 'audio/x-flac') {
+    return 'audio/flac';
+  }
+
+  // If extension is known, prefer exact mapping when cleanMime is empty, generic, or mismatched
+  if (ext && extMimeMap[ext]) {
+    if (
+      !cleanMime ||
+      cleanMime === 'application/octet-stream' ||
+      cleanMime === 'binary/octet-stream' ||
+      (AUDIO_FILE_EXTENSIONS.has(ext) && !cleanMime.startsWith('audio/'))
+    ) {
+      return extMimeMap[ext];
+    }
+    return extMimeMap[ext];
+  }
+
+  if (cleanMime.startsWith('audio/') || cleanMime.startsWith('video/')) {
+    return cleanMime;
+  }
+
+  return isAudioFilenameOrMime(filename, rawMimeType) ? 'audio/mp3' : 'video/mp4';
+}
+
 export interface CaptionPreset {
   id: string;
   name: string;

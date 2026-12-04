@@ -10,10 +10,17 @@ import {
   ArrowRight,
   UploadCloud,
   Captions,
+  Download,
 } from 'lucide-react';
-import type { NavPage, ProjectRecord } from '../../shared/types.ts';
+import type { ClipRecord, NavPage, ProjectRecord } from '../../shared/types.ts';
 import { isAudioProject } from '../../shared/presets.ts';
-import { formatDurationHuman, formatTimecode, isRtlText } from '../lib/format.ts';
+import {
+  formatJsonFromClip,
+  formatSrtFromSegments,
+  formatTxtFromSegments,
+  formatVttFromSegments,
+} from '../lib/browserFallback.ts';
+import { formatDurationHuman, formatTimecode, formatTimestamp, isRtlText } from '../lib/format.ts';
 
 interface AnalysisPageProps {
   project: ProjectRecord | null;
@@ -26,10 +33,12 @@ export function AnalysisPage({ project, onResumeOrStart, onNavigate }: AnalysisP
   const [searchQuery, setSearchQuery] = useState('');
   const [triggering, setTriggering] = useState(false);
   const [videoError, setVideoError] = useState(false);
+  const [mediaCurrentTime, setMediaCurrentTime] = useState(0);
 
   React.useEffect(() => {
     setVideoError(false);
-  }, [project?.sourceUrl]);
+    setMediaCurrentTime(0);
+  }, [project?.id, project?.sourceUrl]);
 
   const filteredTranscript = useMemo(() => {
     if (!project) return [];
@@ -63,14 +72,59 @@ export function AnalysisPage({ project, onResumeOrStart, onNavigate }: AnalysisP
       Math.max(1, project.pipelineStages.length)
   );
 
+  const activeCaptionSegment =
+    project.transcript.find(
+      (s) => mediaCurrentTime >= s.start - 0.05 && mediaCurrentTime <= s.end + 0.1
+    ) || null;
+
   const jumpToTime = (sec: number) => {
     if (videoRef.current && !videoError) {
       try {
         videoRef.current.currentTime = sec;
+        setMediaCurrentTime(sec);
         void videoRef.current.play().catch(() => {});
       } catch {
         // ignore seek errors when media is not yet ready
       }
+    }
+  };
+
+  const triggerDownloadFile = (content: string, filename: string, mimeType: string) => {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleDownloadSubtitle = (format: 'srt' | 'vtt' | 'txt' | 'json') => {
+    if (project.transcript.length === 0) return;
+    const baseName = (project.name || 'captions').replace(/[^a-zA-Z0-9-_]/g, '_') || 'captions';
+    if (format === 'srt') {
+      triggerDownloadFile(formatSrtFromSegments(project.transcript, 0), `${baseName}.srt`, 'text/plain;charset=utf-8');
+    } else if (format === 'vtt') {
+      triggerDownloadFile(formatVttFromSegments(project.transcript, 0), `${baseName}.vtt`, 'text/vtt;charset=utf-8');
+    } else if (format === 'txt') {
+      triggerDownloadFile(formatTxtFromSegments(project.transcript, 0, true), `${baseName}.txt`, 'text/plain;charset=utf-8');
+    } else if (format === 'json') {
+      const dummyClip: ClipRecord =
+        project.clips[0] ||
+        ({
+          id: project.id,
+          projectId: project.id,
+          title: project.name,
+          startTime: 0,
+          endTime: project.metadata?.duration || 30,
+        } as ClipRecord);
+      triggerDownloadFile(
+        formatJsonFromClip(project, dummyClip, project.transcript),
+        `${baseName}.json`,
+        'application/json;charset=utf-8'
+      );
     }
   };
 
@@ -245,36 +299,111 @@ export function AnalysisPage({ project, onResumeOrStart, onNavigate }: AnalysisP
           {(project.sourceUrl || project.audioUrl || project.browserProxyStatus === 'transcoding' || project.thumbnailUrl) && (
             <div className="rounded-xl studio-panel overflow-hidden">
               {isAudioProject(project) ? (
-                <div className="p-5 bg-gradient-to-br from-[#06150E] via-[#091D14] to-[#040B08] space-y-3">
+                <div className="p-5 bg-gradient-to-br from-[#06150E] via-[#091D14] to-[#040B08] space-y-4">
                   <div className="flex items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-[#059669]/25 border border-[#10B981]/40 text-[11px] font-semibold text-emerald-300">
-                      Audio Stream · Synchronized Transcription
+                      Audio Stream · Live Synchronized Captions
                     </span>
                     <span className="font-mono text-xs text-[#F5C451] tabular-nums">
+                      {formatTimestamp(mediaCurrentTime)} /{' '}
                       {project.metadata ? formatDurationHuman(project.metadata.duration) : 'Audio'}
                     </span>
                   </div>
+
+                  {/* Live Synchronized Subtitle Teleprompter Overlay for Audio */}
+                  <div className="min-h-[76px] rounded-xl bg-[#040A07]/95 border border-[#D4AF37]/35 px-4 py-3 flex flex-col items-center justify-center text-center">
+                    {activeCaptionSegment ? (
+                      <p
+                        dir={isRtlText(activeCaptionSegment.text) ? 'rtl' : 'ltr'}
+                        className="font-display text-base font-bold text-white leading-snug"
+                      >
+                        {activeCaptionSegment.words && activeCaptionSegment.words.length > 0
+                          ? activeCaptionSegment.words.map((w) => {
+                              const isWordActive =
+                                mediaCurrentTime >= w.start - 0.04 && mediaCurrentTime <= w.end + 0.08;
+                              return (
+                                <span
+                                  key={w.id}
+                                  className={`inline-block mx-0.5 px-1 rounded ${
+                                    isWordActive
+                                      ? 'bg-[#F5C451] text-[#050A07] font-extrabold'
+                                      : 'text-white'
+                                  }`}
+                                >
+                                  {w.word}
+                                </span>
+                              );
+                            })
+                          : activeCaptionSegment.text}
+                      </p>
+                    ) : project.status === 'analyzing' ? (
+                      <span className="inline-flex items-center gap-2 text-xs text-[#F5C451]">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Transcribing audio &amp; syncing phrase timestamps...
+                      </span>
+                    ) : (
+                      <span className="text-xs text-zinc-400">
+                        {project.transcript.length > 0
+                          ? 'Play audio to watch synchronized captions highlight live'
+                          : 'Waiting for audio transcription...'}
+                      </span>
+                    )}
+                  </div>
+
                   <audio
                     ref={videoRef as React.RefObject<HTMLAudioElement | null>}
                     src={project.audioUrl || project.sourceUrl}
                     controls
                     preload="metadata"
+                    onTimeUpdate={(e) => setMediaCurrentTime(e.currentTarget.currentTime)}
                     className="w-full h-10"
                   />
                 </div>
               ) : (
                 <div className="aspect-video bg-black relative">
                   {project.sourceUrl && !videoError ? (
-                    <video
-                      ref={videoRef}
-                      src={project.sourceUrl}
-                      poster={project.thumbnailUrl}
-                      controls
-                      playsInline
-                      preload="metadata"
-                      onError={() => setVideoError(true)}
-                      className="w-full h-full object-contain"
-                    />
+                    <>
+                      <video
+                        ref={videoRef}
+                        src={project.sourceUrl}
+                        poster={project.thumbnailUrl}
+                        controls
+                        playsInline
+                        preload="metadata"
+                        onTimeUpdate={(e) => setMediaCurrentTime(e.currentTarget.currentTime)}
+                        onError={() => setVideoError(true)}
+                        className="w-full h-full object-contain"
+                      />
+                      {activeCaptionSegment && (
+                        <div className="pointer-events-none absolute inset-x-4 bottom-12 z-20 flex justify-center">
+                          <div
+                            dir={isRtlText(activeCaptionSegment.text) ? 'rtl' : 'ltr'}
+                            className="px-4 py-2 rounded-xl bg-black/85 border border-[#D4AF37]/50 text-center shadow-2xl max-w-[92%]"
+                          >
+                            <p className="font-display text-sm sm:text-base font-bold text-white leading-snug">
+                              {activeCaptionSegment.words && activeCaptionSegment.words.length > 0
+                                ? activeCaptionSegment.words.map((w) => {
+                                    const isWordActive =
+                                      mediaCurrentTime >= w.start - 0.04 && mediaCurrentTime <= w.end + 0.08;
+                                    return (
+                                      <span
+                                        key={w.id}
+                                        className={`inline-block mx-0.5 px-1 rounded ${
+                                          isWordActive
+                                            ? 'bg-[#F5C451] text-[#050A07] font-extrabold'
+                                            : 'text-white'
+                                        }`}
+                                      >
+                                        {w.word}
+                                      </span>
+                                    );
+                                  })
+                                : activeCaptionSegment.text}
+                            </p>
+                          </div>
+                        </div>
+                      )}
+                    </>
                   ) : (
                     <div className="w-full h-full flex items-center justify-center relative text-center p-4">
                       {project.thumbnailUrl && (
@@ -304,18 +433,31 @@ export function AnalysisPage({ project, onResumeOrStart, onNavigate }: AnalysisP
                   Timestamped Speech Transcript
                 </h2>
                 <p className="text-xs text-zinc-400 tabular-nums">
-                  {project.transcript.length} segments · Click any line to seek original video
+                  {project.transcript.length} segments · Click any line to seek playback
                 </p>
               </div>
-              <div className="relative w-full sm:w-64">
-                <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search spoken words..."
-                  className="w-full h-8 pl-8 pr-3 rounded-lg bg-[#0C1510] border border-[#D4AF37]/18 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#D4AF37]"
-                />
+              <div className="flex flex-wrap items-center gap-2">
+                {project.transcript.length > 0 &&
+                  (['srt', 'vtt', 'txt', 'json'] as const).map((fmt) => (
+                    <button
+                      key={fmt}
+                      type="button"
+                      onClick={() => handleDownloadSubtitle(fmt)}
+                      className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg bg-[#0E1913] hover:bg-[#15261D] border border-[#D4AF37]/25 font-mono text-[11px] font-semibold text-[#F5C451]"
+                    >
+                      <Download className="w-3 h-3 text-emerald-400" />.{fmt.toUpperCase()}
+                    </button>
+                  ))}
+                <div className="relative w-full sm:w-52">
+                  <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search spoken words..."
+                    className="w-full h-8 pl-8 pr-3 rounded-lg bg-[#0C1510] border border-[#D4AF37]/18 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#D4AF37]"
+                  />
+                </div>
               </div>
             </div>
 
@@ -327,27 +469,36 @@ export function AnalysisPage({ project, onResumeOrStart, onNavigate }: AnalysisP
                     : 'No transcript segments available yet.'}
                 </div>
               ) : (
-                filteredTranscript.map((seg) => (
-                  <button
-                    key={seg.id}
-                    onClick={() => jumpToTime(seg.start)}
-                    className="w-full text-left px-4 py-3 hover:bg-[#059669]/10 transition-colors flex items-start gap-3"
-                  >
-                    <span className="font-mono text-[11px] text-[#F5C451] tabular-nums shrink-0 mt-0.5 flex items-center gap-1">
-                      <Play className="w-3 h-3" />
-                      {formatTimecode(seg.start)}
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[11px] font-medium text-emerald-300/80">{seg.speaker}</div>
-                      <p
-                        dir={isRtlText(seg.text) ? 'rtl' : 'ltr'}
-                        className="mt-0.5 text-sm text-zinc-200 leading-relaxed"
-                      >
-                        {seg.text}
-                      </p>
-                    </div>
-                  </button>
-                ))
+                filteredTranscript.map((seg) => {
+                  const isCurrent = activeCaptionSegment?.id === seg.id;
+                  return (
+                    <button
+                      key={seg.id}
+                      onClick={() => jumpToTime(seg.start)}
+                      className={`w-full text-left px-4 py-3 transition-colors flex items-start gap-3 ${
+                        isCurrent
+                          ? 'bg-[#059669]/20 border-l-2 border-l-[#F5C451]'
+                          : 'hover:bg-[#059669]/10'
+                      }`}
+                    >
+                      <span className="font-mono text-[11px] text-[#F5C451] tabular-nums shrink-0 mt-0.5 flex items-center gap-1">
+                        <Play className="w-3 h-3" />
+                        {formatTimecode(seg.start)}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[11px] font-medium text-emerald-300/80">
+                          {seg.speaker} · {formatTimestamp(seg.start)} – {formatTimestamp(seg.end)}
+                        </div>
+                        <p
+                          dir={isRtlText(seg.text) ? 'rtl' : 'ltr'}
+                          className="mt-0.5 text-sm text-zinc-200 leading-relaxed"
+                        >
+                          {seg.text}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })
               )}
             </div>
           </div>
