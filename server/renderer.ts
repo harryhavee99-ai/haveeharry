@@ -34,6 +34,7 @@ import { store } from './store.ts';
 import { logBackendError } from './logger.ts';
 import { getMusicTrackPath, getSfxPath } from './music.ts';
 import { FFMPEG_BIN, FFPROBE_BIN, probeMediaViaFFmpegStderr } from './binaries.ts';
+import { isAudioProject } from '../shared/presets.ts';
 
 /**
  * Resolves the persistent on-disk path of a clip's rendered MP4 file safely.
@@ -923,6 +924,93 @@ export function generateVttSubtitles(project: ProjectRecord, clip: ClipRecord): 
   return blocks.join('\n');
 }
 
+function formatReadableTimestamp(sec: number): string {
+  const safe = Math.max(0, sec);
+  const mins = Math.floor(safe / 60);
+  const secs = (safe % 60).toFixed(2).padStart(5, '0');
+  return `${String(mins).padStart(2, '0')}:${secs}`;
+}
+
+export function generateTxtTranscript(
+  project: ProjectRecord,
+  clip: ClipRecord,
+  includeTimestamps = true
+): string {
+  const segments = getClipSegments(project, clip);
+  const style = clip.captionStyle;
+  const leadInSec = (style.wordLeadInMs ?? 35) / 1000;
+  const offsetSec = (style.timingOffsetMs || 0) / 1000 - leadInSec;
+  const clipDur = Math.max(1, clip.endTime - clip.startTime);
+
+  const lines: string[] = [];
+  for (const seg of segments) {
+    const start = Math.max(0, seg.start - clip.startTime + offsetSec);
+    const end = Math.min(clipDur, Math.max(start + 0.15, seg.end - clip.startTime + offsetSec));
+    if (end <= 0 || start >= clipDur) continue;
+    const text = seg.text.trim();
+    if (!text) continue;
+    if (includeTimestamps) {
+      lines.push(`[${formatReadableTimestamp(start)} - ${formatReadableTimestamp(end)}] ${text}`);
+    } else {
+      lines.push(text);
+    }
+  }
+  return lines.join('\n') + (lines.length > 0 ? '\n' : '');
+}
+
+export function generateJsonTranscript(project: ProjectRecord, clip: ClipRecord): string {
+  const segments = getClipSegments(project, clip);
+  const style = clip.captionStyle;
+  const leadInSec = (style.wordLeadInMs ?? 35) / 1000;
+  const offsetSec = (style.timingOffsetMs || 0) / 1000 - leadInSec;
+  const clipDur = Math.max(1, clip.endTime - clip.startTime);
+
+  const exportedSegments = segments
+    .map((seg, idx) => {
+      const startTime = Number(Math.max(0, seg.start - clip.startTime + offsetSec).toFixed(3));
+      const endTime = Number(
+        Math.min(clipDur, Math.max(startTime + 0.1, seg.end - clip.startTime + offsetSec)).toFixed(3)
+      );
+      const words = (seg.words || []).map((w) => ({
+        word: w.word,
+        startTime: Number(Math.max(0, w.start - clip.startTime + offsetSec).toFixed(3)),
+        endTime: Number(
+          Math.min(clipDur, Math.max(0, w.end - clip.startTime + offsetSec)).toFixed(3)
+        ),
+      }));
+      return {
+        index: idx + 1,
+        id: seg.id,
+        startTime,
+        endTime,
+        duration: Number(Math.max(0.05, endTime - startTime).toFixed(3)),
+        text: seg.text.trim(),
+        speaker: seg.speaker || 'Speaker 1',
+        words,
+      };
+    })
+    .filter((s) => s.text.length > 0 && s.endTime > 0 && s.startTime < clipDur);
+
+  const payload = {
+    projectId: project.id,
+    projectName: project.name,
+    mediaType: project.mediaType || (isAudioProject(project) ? 'audio' : 'video'),
+    language: project.detectedLanguage || project.analysisConfig?.language || 'auto',
+    clipId: clip.id,
+    clipTitle: clip.title,
+    clipStartTime: Number(clip.startTime.toFixed(3)),
+    clipEndTime: Number(clip.endTime.toFixed(3)),
+    clipDuration: Number(clipDur.toFixed(3)),
+    timingOffsetMs: style.timingOffsetMs || 0,
+    segmentCount: exportedSegments.length,
+    wordCount: exportedSegments.reduce((sum, s) => sum + s.words.length, 0),
+    exportedAt: new Date().toISOString(),
+    captions: exportedSegments,
+  };
+
+  return JSON.stringify(payload, null, 2);
+}
+
 /**
  * Generates a 0%-re-encode bit-exact MP4 with embedded selectable mov_text soft subtitles
  * (preserves 100% original video & audio streams untouched whenever source codecs are MP4-compatible).
@@ -956,51 +1044,105 @@ export async function renderSoftSubtitledMp4(params: {
     Boolean(clip.isFullVideoCaption) ||
     (clip.startTime <= 0.05 && clip.endTime >= (project.metadata.duration || 0) - 0.15);
   const clipDur = Math.max(1, clip.endTime - clip.startTime);
+  const isAudioOnly = isAudioProject(project);
 
   const srcVideoCodec = (project.metadata.codec || '').toLowerCase();
   const srcAudioCodec = (project.metadata.audioCodec || '').toLowerCase();
-  const canStreamCopyVideo = srcVideoCodec === 'h264' || srcVideoCodec === 'hevc' || srcVideoCodec === 'h265' || srcVideoCodec === 'mpeg4';
+  const canStreamCopyVideo =
+    !isAudioOnly &&
+    (srcVideoCodec === 'h264' || srcVideoCodec === 'hevc' || srcVideoCodec === 'h265' || srcVideoCodec === 'mpeg4');
   const canStreamCopyAudio = srcAudioCodec === 'aac' || srcAudioCodec === 'mp3' || srcAudioCodec === 'none';
 
   const trimArgs = isFullVideo ? [] : ['-ss', clip.startTime.toFixed(3), '-t', clipDur.toFixed(3)];
 
   const runMux = async (copyVideo: boolean) => {
-    const args: string[] = [
-      '-loglevel',
-      'error',
-      '-y',
-      ...trimArgs,
-      '-i',
-      project.sourcePath!,
-      '-sub_charenc',
-      'UTF-8',
-      '-i',
-      srtPath,
-      '-map',
-      '0:v:0',
-      ...(srcAudioCodec !== 'none' ? ['-map', '0:a:0?'] : []),
-      '-map',
-      '1:0',
-      ...(copyVideo
-        ? ['-c:v', 'copy']
-        : ['-c:v', 'libx264', '-preset', 'medium', '-crf', '16', '-pix_fmt', 'yuv420p']),
-      ...(srcAudioCodec !== 'none'
-        ? canStreamCopyAudio && copyVideo
-          ? ['-c:a', 'copy']
-          : ['-c:a', 'aac', '-b:a', '256k', '-ar', '48000']
-        : ['-an']),
-      '-c:s',
-      'mov_text',
-      '-metadata:s:s:0',
-      'language=eng',
-      '-disposition:s:0',
-      'default',
-      '-movflags',
-      '+faststart',
-      '-f',
-      'mp4',
-      tmpOutPath,
-    ];
+    const args: string[] = isAudioOnly
+      ? [
+          '-loglevel',
+          'error',
+          '-y',
+          '-f',
+          'lavfi',
+          '-i',
+          `color=c=0x081510:s=1080x1920:r=30:d=${clipDur.toFixed(3)}`,
+          ...trimArgs,
+          '-i',
+          project.sourcePath!,
+          '-sub_charenc',
+          'UTF-8',
+          '-i',
+          srtPath,
+          '-map',
+          '0:v:0',
+          '-map',
+          '1:a:0?',
+          '-map',
+          '2:0',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'ultrafast',
+          '-tune',
+          'animation',
+          '-crf',
+          '18',
+          '-pix_fmt',
+          'yuv420p',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '192k',
+          '-ar',
+          '48000',
+          '-c:s',
+          'mov_text',
+          '-metadata:s:s:0',
+          'language=eng',
+          '-disposition:s:0',
+          'default',
+          '-shortest',
+          '-movflags',
+          '+faststart',
+          '-f',
+          'mp4',
+          tmpOutPath,
+        ]
+      : [
+          '-loglevel',
+          'error',
+          '-y',
+          ...trimArgs,
+          '-i',
+          project.sourcePath!,
+          '-sub_charenc',
+          'UTF-8',
+          '-i',
+          srtPath,
+          '-map',
+          '0:v:0',
+          ...(srcAudioCodec !== 'none' ? ['-map', '0:a:0?'] : []),
+          '-map',
+          '1:0',
+          ...(copyVideo
+            ? ['-c:v', 'copy']
+            : ['-c:v', 'libx264', '-preset', 'medium', '-crf', '16', '-pix_fmt', 'yuv420p']),
+          ...(srcAudioCodec !== 'none'
+            ? canStreamCopyAudio && copyVideo
+              ? ['-c:a', 'copy']
+              : ['-c:a', 'aac', '-b:a', '256k', '-ar', '48000']
+            : ['-an']),
+          '-c:s',
+          'mov_text',
+          '-metadata:s:s:0',
+          'language=eng',
+          '-disposition:s:0',
+          'default',
+          '-movflags',
+          '+faststart',
+          '-f',
+          'mp4',
+          tmpOutPath,
+        ];
 
     await new Promise<void>((resolve, reject) => {
       const proc = spawn(FFMPEG_BIN, args);
@@ -1272,6 +1414,7 @@ export async function renderClipWithFFmpeg(params: {
 
   const inW = project.metadata.width || 1920;
   const inH = project.metadata.height || 1080;
+  const isAudioOnly = isAudioProject(project);
   const isFullVideo =
     Boolean(clip.isFullVideoCaption) ||
     (clip.startTime <= 0.05 && clip.endTime >= (project.metadata.duration || 0) - 0.15 && Boolean(clip.preserveOriginalVideo));
@@ -1288,7 +1431,9 @@ export async function renderClipWithFFmpeg(params: {
   const clipDur = Math.max(1, clip.endTime - clip.startTime);
 
   if (preserveOriginal) {
-    const detail = `Burning high-end captions onto original video (${outW}×${outH} · original quality, zero video changes)...`;
+    const detail = isAudioOnly
+      ? `Rendering studio audiogram video with time-synced captions (${outW}×${outH})...`
+      : `Burning high-end captions onto original video (${outW}×${outH} · original quality, zero video changes)...`;
     job.stageDetail = detail;
     store.upsertExportJob(job);
     updateClipRenderState(project.id, clip.id, {
@@ -1309,7 +1454,16 @@ export async function renderClipWithFFmpeg(params: {
   let videoStreamLabel = '[0:v]';
   const complexFilters: string[] = [];
 
-  if (preserveOriginal) {
+  if (isAudioOnly) {
+    // AUDIOGRAM STUDIO MODE:
+    // Input 0 is a 1080x1920 (or selected aspect ratio) studio dark emerald-slate background canvas.
+    // Draw a subtle top/bottom studio accent frame and animated progress bar before burning in ASS captions.
+    const barH = Math.max(6, Math.round(outH * 0.006));
+    vfParts.push(
+      `drawbox=x=0:y=${outH - barH}:w=iw:h=${barH}:color=0x0D261C@0.8:t=fill`,
+      `drawbox=x=0:y=${outH - barH}:w=iw*min(1\\,t/${clipDur.toFixed(2)}):h=${barH}:color=0x10B981@0.95:t=fill`
+    );
+  } else if (preserveOriginal) {
     // CAPTIONS-ONLY / PRESERVE ORIGINAL VIDEO MODE:
     // Zero crop, zero zoom, zero pan, zero color grading, zero fades, zero extra overlays.
     // Only adjust by 1px if source had an odd pixel dimension (required by yuv420p H.264).
@@ -1490,9 +1644,22 @@ export async function renderClipWithFFmpeg(params: {
   complexFilters.push(vChain);
 
   // 5. Audio inputs & Mixing (Bit-exact audio copy in preserveOriginal mode when no music mix is added)
-  const inputs: string[] = isFullVideo
+  const sourceInputArgs: string[] = isFullVideo
     ? ['-i', project.sourcePath]
     : ['-accurate_seek', '-ss', clip.startTime.toFixed(3), '-t', clipDur.toFixed(3), '-i', project.sourcePath];
+
+  const inputs: string[] = isAudioOnly
+    ? [
+        '-f',
+        'lavfi',
+        '-i',
+        `color=c=0x081510:s=${outW}x${outH}:r=30:d=${clipDur.toFixed(3)}`,
+        ...sourceInputArgs,
+      ]
+    : [...sourceInputArgs];
+
+  const voiceInputIdx = isAudioOnly ? 1 : 0;
+  let nextInputIdx = isAudioOnly ? 2 : 1;
 
   const srcAudioCodec = (project.metadata.audioCodec || 'none').toLowerCase();
   const hasSourceAudio = srcAudioCodec !== 'none';
@@ -1507,11 +1674,11 @@ export async function renderClipWithFFmpeg(params: {
   let sfxInputIdx = -1;
 
   if (musicPath) {
-    musicInputIdx = 1;
+    musicInputIdx = nextInputIdx++;
     inputs.push('-stream_loop', '-1', '-t', clipDur.toFixed(3), '-i', musicPath);
   }
   if (sfxPath) {
-    sfxInputIdx = musicInputIdx >= 0 ? 2 : 1;
+    sfxInputIdx = nextInputIdx++;
     inputs.push('-i', sfxPath);
   }
 
@@ -1533,7 +1700,7 @@ export async function renderClipWithFFmpeg(params: {
   ) {
     // 100% lossless original audio pass-through!
     copyOriginalAudio = true;
-    audioMapLabel = '0:a:0';
+    audioMapLabel = `${voiceInputIdx}:a:0`;
   } else if (hasSourceAudio && musicInputIdx >= 0) {
     const fadeExpr = [
       fadeIn > 0.05 ? `afade=t=in:st=0:d=${fadeIn.toFixed(2)}` : '',
@@ -1543,7 +1710,7 @@ export async function renderClipWithFFmpeg(params: {
       .join(',');
 
     const musicPrep = `[${musicInputIdx}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${musVol.toFixed(3)}${fadeExpr ? `,${fadeExpr}` : ''}[mus_raw]`;
-    const voicePrep = `[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${origVol.toFixed(3)}[v_base]`;
+    const voicePrep = `[${voiceInputIdx}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${origVol.toFixed(3)}[v_base]`;
 
     if (clip.audioMix.autoDucking) {
       complexFilters.push(
@@ -1562,7 +1729,9 @@ export async function renderClipWithFFmpeg(params: {
     }
     audioMapLabel = '[a_mixed]';
   } else if (hasSourceAudio) {
-    complexFilters.push(`[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${origVol.toFixed(3)}[a_mixed]`);
+    complexFilters.push(
+      `[${voiceInputIdx}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${origVol.toFixed(3)}[a_mixed]`
+    );
     audioMapLabel = '[a_mixed]';
   } else if (musicInputIdx >= 0) {
     complexFilters.push(
@@ -1595,15 +1764,17 @@ export async function renderClipWithFFmpeg(params: {
           ? '21'
           : '22';
   // Keep long full-video encodes fast while preserving CRF 16 visual fidelity
-  const encodePreset = preserveOriginal
-    ? clipDur > 600
-      ? 'fast'
-      : 'medium'
-    : qualityTier === 'master'
-      ? 'slow'
-      : qualityTier === 'excellent'
-        ? 'medium'
-        : 'fast';
+  const encodePreset = isAudioOnly
+    ? 'ultrafast'
+    : preserveOriginal
+      ? clipDur > 600
+        ? 'fast'
+        : 'medium'
+      : qualityTier === 'master'
+        ? 'slow'
+        : qualityTier === 'excellent'
+          ? 'medium'
+          : 'fast';
 
   const codecExtraFlags: string[] =
     options.codec === 'h265'

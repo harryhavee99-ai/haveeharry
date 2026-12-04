@@ -11,7 +11,9 @@ import type {
 } from '../../shared/types.ts';
 import {
   formatAssFromClip,
+  formatJsonFromClip,
   formatSrtFromSegments,
+  formatTxtFromSegments,
   formatVttFromSegments,
   getBrowserProjectClip,
   handleBrowserFallbackRequest,
@@ -19,6 +21,7 @@ import {
   registerLocalVideoFile,
   storeBrowserUploadChunk,
 } from './browserFallback.ts';
+import { isAudioFilenameOrMime } from '../../shared/presets.ts';
 
 class ApiResponseError extends Error {
   status: number;
@@ -595,12 +598,16 @@ export const api = {
   downloadClipSubtitleFile: async (
     projectId: string,
     clipId: string,
-    format: 'srt' | 'vtt' | 'ass',
-    fallbackName = 'SkaDoosh_Captions'
+    format: 'srt' | 'vtt' | 'txt' | 'json' | 'ass',
+    fallbackName = 'SkaDoosh_Captions',
+    options?: { includeTimestamps?: boolean }
   ): Promise<{ filename: string; fileSize: number }> => {
-    const mimeMap: Record<'srt' | 'vtt' | 'ass', string> = {
+    const includeTimestamps = options?.includeTimestamps ?? true;
+    const mimeMap: Record<'srt' | 'vtt' | 'txt' | 'json' | 'ass', string> = {
       srt: 'application/x-subrip;charset=utf-8',
       vtt: 'text/vtt;charset=utf-8',
+      txt: 'text/plain;charset=utf-8',
+      json: 'application/json;charset=utf-8',
       ass: 'text/plain;charset=utf-8',
     };
 
@@ -616,9 +623,14 @@ export const api = {
           ? formatSrtFromSegments(segs, clip.startTime)
           : format === 'vtt'
             ? formatVttFromSegments(segs, clip.startTime)
-            : formatAssFromClip(clip);
+            : format === 'txt'
+              ? formatTxtFromSegments(segs, clip.startTime, includeTimestamps)
+              : format === 'json'
+                ? formatJsonFromClip(project, clip, segs)
+                : formatAssFromClip(clip);
       const blob = new Blob([textContent], { type: mimeMap[format] });
-      const filename = `${fallbackName.replace(/[^a-zA-Z0-9-_]/g, '_') || 'captions'}.${format}`;
+      const suffix = format === 'txt' ? (includeTimestamps ? '_timestamps' : '_plain') : '';
+      const filename = `${fallbackName.replace(/[^a-zA-Z0-9-_]/g, '_') || 'captions'}${suffix}.${format}`;
       const objectUrl = URL.createObjectURL(blob);
       try {
         const link = document.createElement('a');
@@ -634,7 +646,8 @@ export const api = {
       return { filename, fileSize: blob.size };
     }
 
-    const res = await fetch(`/api/projects/${projectId}/clips/${clipId}/subtitles.${format}`, {
+    const qs = format === 'txt' && !includeTimestamps ? '?timestamps=false' : '';
+    const res = await fetch(`/api/projects/${projectId}/clips/${clipId}/subtitles.${format}${qs}`, {
       method: 'GET',
       credentials: 'include',
       cache: 'no-store',
@@ -650,7 +663,7 @@ export const api = {
         res.url
       );
     }
-    if (contentType.includes('text/html') || contentType.includes('application/json')) {
+    if (contentType.includes('text/html') || (format !== 'json' && contentType.includes('application/json'))) {
       const errText = await res.text();
       throw classifyResponseError(
         res.status,
@@ -669,9 +682,10 @@ export const api = {
 
     const disp = res.headers.get('content-disposition') || '';
     const match = disp.match(/filename="?([^"]+)"?/i);
+    const suffix = format === 'txt' ? (includeTimestamps ? '_timestamps' : '_plain') : '';
     const filename =
       match?.[1] ||
-      `${fallbackName.replace(/[^a-zA-Z0-9-_]/g, '_') || 'captions'}.${format}`;
+      `${fallbackName.replace(/[^a-zA-Z0-9-_]/g, '_') || 'captions'}${suffix}.${format}`;
 
     const objectUrl = URL.createObjectURL(blob);
     try {
@@ -815,11 +829,12 @@ function probeVideoFileInBrowser(
   if (typeof document === 'undefined' || typeof URL === 'undefined') {
     return Promise.resolve({});
   }
+  const isAudio = isAudioFilenameOrMime(file.name, file.type);
   return new Promise((resolve) => {
     let settled = false;
-    const video = document.createElement('video');
-    video.preload = 'metadata';
-    video.muted = true;
+    const mediaEl = document.createElement(isAudio ? 'audio' : 'video');
+    mediaEl.preload = 'metadata';
+    mediaEl.muted = true;
     const objectUrl = URL.createObjectURL(file);
 
     const finish = (meta: { duration?: number; width?: number; height?: number }) => {
@@ -827,8 +842,8 @@ function probeVideoFileInBrowser(
       settled = true;
       clearTimeout(timer);
       try {
-        video.removeAttribute('src');
-        video.load();
+        mediaEl.removeAttribute('src');
+        mediaEl.load();
       } catch {
         // ignore
       }
@@ -842,15 +857,20 @@ function probeVideoFileInBrowser(
 
     const timer = setTimeout(() => finish({}), 6000);
 
-    video.onloadedmetadata = () => {
-      const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : undefined;
-      const width = video.videoWidth >= 64 ? video.videoWidth : undefined;
-      const height = video.videoHeight >= 64 ? video.videoHeight : undefined;
-      finish({ duration, width, height });
+    mediaEl.onloadedmetadata = () => {
+      const duration = Number.isFinite(mediaEl.duration) && mediaEl.duration > 0 ? mediaEl.duration : undefined;
+      if (isAudio) {
+        finish({ duration, width: 1080, height: 1920 });
+      } else {
+        const videoEl = mediaEl as HTMLVideoElement;
+        const width = videoEl.videoWidth >= 64 ? videoEl.videoWidth : undefined;
+        const height = videoEl.videoHeight >= 64 ? videoEl.videoHeight : undefined;
+        finish({ duration, width, height });
+      }
     };
 
-    video.onerror = () => finish({});
-    video.src = objectUrl;
+    mediaEl.onerror = () => finish({});
+    mediaEl.src = objectUrl;
   });
 }
 

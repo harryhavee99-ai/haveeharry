@@ -22,6 +22,7 @@ import {
   X,
   Clock,
   Sliders,
+  Music,
 } from 'lucide-react';
 import type {
   AspectRatio,
@@ -31,6 +32,7 @@ import type {
   TranscriptSegment,
   WordTiming,
 } from '../../shared/types.ts';
+import { isAudioProject } from '../../shared/presets.ts';
 import { api } from '../lib/api.ts';
 import {
   buildCssFilterFromGrading,
@@ -162,6 +164,8 @@ export function ClipPreviewPlayer({
   const [customShiftMs, setCustomShiftMs] = useState<number>(50);
   const [resyncingLive, setResyncingLive] = useState(false);
   const [showLiveSyncDock, setShowLiveSyncDock] = useState<boolean>(true);
+  const [showTeleprompterView, setShowTeleprompterView] = useState<boolean>(true);
+  const isAudioMode = isAudioProject(project);
   const [timelineDragState, setTimelineDragState] = useState<{
     segId: string;
     mode: 'start' | 'end' | 'move';
@@ -276,7 +280,7 @@ export function ClipPreviewPlayer({
     effectiveRenderStatus === 'saving';
 
   const showingRendered = Boolean((previewRendered || verifyRenderedMp4) && effectiveRenderedUrl);
-  const effectiveSourceUrl = localProxyUrl || project.sourceUrl;
+  const effectiveSourceUrl = localProxyUrl || (isAudioMode ? project.audioUrl || project.sourceUrl : project.sourceUrl);
   const videoSrc = showingRendered ? effectiveRenderedUrl : effectiveSourceUrl;
 
   useEffect(() => {
@@ -291,7 +295,7 @@ export function ClipPreviewPlayer({
 
   // Automatically trigger or poll universal H.264 browser preview transcoding if sourceUrl is missing or failed to decode
   const triggerH264BrowserPreviewRepair = async (force = true) => {
-    if (proxyRepairing || !project.id) return;
+    if (proxyRepairing || !project.id || isAudioMode) return;
     setProxyRepairing(true);
     try {
       const res = await api.ensureBrowserPreview(project.id, force);
@@ -307,7 +311,7 @@ export function ClipPreviewPlayer({
   };
 
   useEffect(() => {
-    if (!showingRendered && (!effectiveSourceUrl || project.browserProxyStatus === 'transcoding')) {
+    if (!isAudioMode && !showingRendered && (!effectiveSourceUrl || project.browserProxyStatus === 'transcoding')) {
       const timer = setInterval(async () => {
         try {
           const res = await api.ensureBrowserPreview(project.id, false);
@@ -321,7 +325,7 @@ export function ClipPreviewPlayer({
       }, 2000);
       return () => clearInterval(timer);
     }
-  }, [project.id, effectiveSourceUrl, project.browserProxyStatus, showingRendered]);
+  }, [isAudioMode, project.id, effectiveSourceUrl, project.browserProxyStatus, showingRendered]);
 
   // Poll project & export job status whenever an H.264 MP4 preview render is running so the player switches immediately when ready
   useEffect(() => {
@@ -1248,46 +1252,153 @@ export function ClipPreviewPlayer({
             />
           )}
 
-        {/* Primary Video Stream */}
+        {/* Primary Video / Audio Stream */}
         {videoSrc && !mediaError ? (
-          <video
-            ref={videoRef}
-            src={videoSrc}
-            poster={clip.thumbnailUrl || project.thumbnailUrl}
-            playsInline
-            preload="metadata"
-            onLoadedMetadata={() => {
-              setMediaError(false);
-              if (videoRef.current) {
-                videoRef.current.playbackRate = playbackRate;
-                if (!showingRendered) {
-                  videoRef.current.currentTime = clip.startTime;
+          <>
+            <video
+              ref={videoRef}
+              src={videoSrc}
+              poster={!isAudioMode ? clip.thumbnailUrl || project.thumbnailUrl : undefined}
+              playsInline
+              preload="metadata"
+              onLoadedMetadata={() => {
+                setMediaError(false);
+                if (videoRef.current) {
+                  videoRef.current.playbackRate = playbackRate;
+                  if (!showingRendered) {
+                    videoRef.current.currentTime = clip.startTime;
+                  }
                 }
-              }
-            }}
-            onTimeUpdate={handleVideoTimeUpdate}
-            onEnded={() => setIsPlaying(false)}
-            onError={() => {
-              setIsPlaying(false);
-              setMediaError(true);
-              if (!showingRendered) {
-                void triggerH264BrowserPreviewRepair(true);
-              }
-            }}
-            style={{
-              filter: cssFilter,
-              opacity: chromaPreviewColor ? 0 : 1,
-              objectPosition:
-                showingRendered || useContainView
-                  ? '50% 50%'
-                  : `${(focalPoint.x * 100).toFixed(1)}% ${(focalPoint.y * 100).toFixed(1)}%`,
-              transform: showingRendered || useContainView ? 'none' : `scale(${liveScale.toFixed(3)})`,
-              transition: isDraggingCrop ? 'none' : 'transform 160ms ease-out',
-            }}
-            className={`w-full h-full ${
-              useContainView ? 'object-contain relative z-10' : 'object-cover'
-            }`}
-          />
+              }}
+              onTimeUpdate={handleVideoTimeUpdate}
+              onEnded={() => setIsPlaying(false)}
+              onError={() => {
+                setIsPlaying(false);
+                setMediaError(true);
+                if (!showingRendered && !isAudioMode) {
+                  void triggerH264BrowserPreviewRepair(true);
+                }
+              }}
+              style={{
+                filter: cssFilter,
+                opacity: chromaPreviewColor || (isAudioMode && !showingRendered) ? 0 : 1,
+                objectPosition:
+                  showingRendered || useContainView
+                    ? '50% 50%'
+                    : `${(focalPoint.x * 100).toFixed(1)}% ${(focalPoint.y * 100).toFixed(1)}%`,
+                transform: showingRendered || useContainView ? 'none' : `scale(${liveScale.toFixed(3)})`,
+                transition: isDraggingCrop ? 'none' : 'transform 160ms ease-out',
+              }}
+              className={`w-full h-full ${
+                useContainView ? 'object-contain relative z-10' : 'object-cover'
+              }`}
+            />
+
+            {/* Audio Studio Audiogram & Live Teleprompter Stage when playing standalone audio files */}
+            {isAudioMode && !showingRendered && !chromaPreviewColor && (
+              <div className="absolute inset-0 z-10 bg-gradient-to-b from-[#06150E] via-[#081C13] to-[#040B07] flex flex-col justify-between p-4">
+                <div className="mt-6 flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-black/45 border border-[#10B981]/30 backdrop-blur-sm">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <div className="w-7 h-7 rounded-lg bg-[#059669]/25 border border-[#D4AF37]/40 flex items-center justify-center text-[#F5C451] shrink-0">
+                      <Music className="w-3.5 h-3.5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-semibold text-white truncate">
+                        {project.originalFilename || project.name}
+                      </div>
+                      <div className="font-mono text-[9px] text-emerald-300 uppercase">
+                        Audio Studio · {(project.metadata?.audioCodec || project.originalContainer || 'MP3').toUpperCase()} · Synchronized Teleprompter
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setShowTeleprompterView((v) => !v);
+                    }}
+                    className="px-2 py-1 rounded-md bg-[#0E1913] hover:bg-[#15261D] border border-[#D4AF37]/30 font-mono text-[10px] font-semibold text-[#F5C451] shrink-0"
+                  >
+                    {showTeleprompterView ? 'Teleprompter ON' : 'Audiogram Only'}
+                  </button>
+                </div>
+
+                {/* Voice-Reactive Animated Audiogram Waveform + Live Synchronized Teleprompter Feed */}
+                <div className="my-auto flex flex-col items-center justify-center gap-3 px-2">
+                  <div className="w-full h-14 flex items-center justify-center gap-1 px-3">
+                    {Array.from({ length: 40 }, (_, i) => {
+                      const barPct = (i / 40) * 100;
+                      const isPlayed = barPct <= progressPct;
+                      const peakVal =
+                        waveformPeaks.length > 0
+                          ? waveformPeaks[Math.min(waveformPeaks.length - 1, Math.floor((i / 40) * waveformPeaks.length))]
+                          : 0.45;
+                      const normPeak = peakVal > 1 ? peakVal / 100 : peakVal;
+                      const pulse = isPlaying ? Math.abs(Math.sin(relTime * 7 + i * 0.45)) * 28 : 0;
+                      const hPct = Math.max(14, Math.min(96, Math.round(normPeak * 72 + pulse)));
+                      return (
+                        <div
+                          key={i}
+                          style={{ height: `${hPct}%` }}
+                          className={`flex-1 max-w-[5px] rounded-full transition-all duration-100 ${
+                            isPlayed
+                              ? 'bg-gradient-to-t from-[#059669] via-[#10B981] to-[#F5C451]'
+                              : 'bg-emerald-900/45'
+                          }`}
+                        />
+                      );
+                    })}
+                  </div>
+
+                  {showTeleprompterView && clipSegments.length > 0 && (() => {
+                    const activeIdx = focusedSyncSegment
+                      ? clipSegments.findIndex((s) => s.id === focusedSyncSegment.id)
+                      : 0;
+                    const safeIdx = Math.max(0, activeIdx);
+                    const prevSeg = safeIdx > 0 ? clipSegments[safeIdx - 1] : null;
+                    const currSeg = clipSegments[safeIdx] || null;
+                    const nextSeg = safeIdx + 1 < clipSegments.length ? clipSegments[safeIdx + 1] : null;
+                    return (
+                      <div className="w-full max-w-[92%] rounded-xl bg-black/55 border border-[#D4AF37]/25 px-3 py-2.5 space-y-1.5 text-center backdrop-blur-sm">
+                        <div className="text-[9px] font-mono uppercase tracking-wider text-[#F5C451]/80">
+                          Live Synchronized Teleprompter
+                        </div>
+                        {prevSeg && (
+                          <div
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              seekToClipRelative(Math.max(0, prevSeg.start - clip.startTime));
+                            }}
+                            className="text-[11px] text-zinc-500 truncate cursor-pointer hover:text-zinc-300"
+                          >
+                            {prevSeg.text}
+                          </div>
+                        )}
+                        {currSeg && (
+                          <div className="text-xs sm:text-sm font-semibold text-emerald-300 leading-snug">
+                            {currSeg.text}
+                          </div>
+                        )}
+                        {nextSeg && (
+                          <div
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              seekToClipRelative(Math.max(0, nextSeg.start - clip.startTime));
+                            }}
+                            className="text-[11px] text-zinc-400/80 truncate cursor-pointer hover:text-zinc-200"
+                          >
+                            {nextSeg.text}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                <div className="h-10" />
+              </div>
+            )}
+          </>
         ) : (
           <div className="relative w-full h-full flex flex-col items-center justify-center text-center p-4 text-xs text-zinc-300 bg-[#07100B]">
             {(clip.thumbnailUrl || project.thumbnailUrl) && !chromaPreviewColor && (
@@ -1955,6 +2066,7 @@ export function ClipPreviewPlayer({
             <option value={1} className="bg-[#0C1510]">1.0×</option>
             <option value={1.25} className="bg-[#0C1510]">1.25×</option>
             <option value={1.5} className="bg-[#0C1510]">1.5×</option>
+            <option value={2} className="bg-[#0C1510]">2.0×</option>
           </select>
 
           <button

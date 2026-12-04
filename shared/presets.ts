@@ -5,7 +5,46 @@ import type {
   ColorGradingConfig,
   FramingConfig,
   MotionGraphicsConfig,
+  ProjectRecord,
 } from './types.ts';
+
+export const AUDIO_FILE_EXTENSIONS = new Set([
+  '.mp3',
+  '.wav',
+  '.m4a',
+  '.aac',
+  '.ogg',
+  '.oga',
+  '.flac',
+  '.opus',
+  '.wma',
+  '.amr',
+  '.aiff',
+  '.aif',
+]);
+
+export function isAudioFilenameOrMime(filename?: string, mimeType?: string): boolean {
+  const lowerMime = (mimeType || '').toLowerCase().trim();
+  if (lowerMime.startsWith('audio/')) {
+    return true;
+  }
+  const lowerName = (filename || '').toLowerCase().trim();
+  const dotIdx = lowerName.lastIndexOf('.');
+  if (dotIdx >= 0) {
+    const ext = lowerName.slice(dotIdx);
+    if (AUDIO_FILE_EXTENSIONS.has(ext)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isAudioProject(project?: ProjectRecord | null): boolean {
+  if (!project) return false;
+  if (project.mediaType === 'audio') return true;
+  if (project.metadata?.codec === 'audio_only') return true;
+  return isAudioFilenameOrMime(project.originalFilename, project.mimeType);
+}
 
 export interface CaptionPreset {
   id: string;

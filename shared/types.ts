@@ -371,6 +371,8 @@ export interface ProjectRecord {
   name: string;
   originalFilename: string;
   mimeType: string;
+  mediaType?: 'video' | 'audio';
+  audioUrl?: string;
   status: ProjectStatus;
   errorMessage?: string;
   uploadProgress: number; // 0..100

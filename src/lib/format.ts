@@ -13,6 +13,10 @@ export function formatTimecode(seconds: number, showDecimals = false): string {
   return showDecimals ? `${base}.${dec}` : base;
 }
 
+export function formatTimestamp(seconds: number, showDecimals = false): string {
+  return formatTimecode(seconds, showDecimals);
+}
+
 export function formatDurationHuman(seconds: number): string {
   const s = Math.max(0, Math.round(seconds || 0));
   const hrs = Math.floor(s / 3600);

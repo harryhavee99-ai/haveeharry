@@ -12,6 +12,7 @@ import {
   Captions,
 } from 'lucide-react';
 import type { NavPage, ProjectRecord } from '../../shared/types.ts';
+import { isAudioProject } from '../../shared/presets.ts';
 import { formatDurationHuman, formatTimecode, isRtlText } from '../lib/format.ts';
 
 interface AnalysisPageProps {
@@ -239,39 +240,59 @@ export function AnalysisPage({ project, onResumeOrStart, onNavigate }: AnalysisP
           </div>
         </div>
 
-        {/* Right: Source Video + Timestamped Transcript */}
+        {/* Right: Source Video/Audio + Timestamped Transcript */}
         <div className="xl:col-span-7 space-y-5">
-          {(project.sourceUrl || project.browserProxyStatus === 'transcoding' || project.thumbnailUrl) && (
+          {(project.sourceUrl || project.audioUrl || project.browserProxyStatus === 'transcoding' || project.thumbnailUrl) && (
             <div className="rounded-xl studio-panel overflow-hidden">
-              <div className="aspect-video bg-black relative">
-                {project.sourceUrl && !videoError ? (
-                  <video
-                    ref={videoRef}
-                    src={project.sourceUrl}
-                    poster={project.thumbnailUrl}
-                    controls
-                    playsInline
-                    preload="metadata"
-                    onError={() => setVideoError(true)}
-                    className="w-full h-full object-contain"
-                  />
-                ) : (
-                  <div className="w-full h-full flex items-center justify-center relative text-center p-4">
-                    {project.thumbnailUrl && (
-                      <img
-                        src={project.thumbnailUrl}
-                        alt={project.name}
-                        className="absolute inset-0 w-full h-full object-cover opacity-35"
-                      />
-                    )}
-                    <div className="relative z-10 px-4 py-2.5 rounded-lg bg-black/75 border border-[#D4AF37]/25 text-xs text-zinc-200 max-w-md">
-                      {project.browserProxyStatus === 'transcoding'
-                        ? 'Converting source video to browser-playable H.264 preview in background — AI analysis continues at full speed.'
-                        : 'Browser cannot decode the raw source codec directly; generated MP4 clips are encoded in standard H.264/AAC.'}
-                    </div>
+              {isAudioProject(project) ? (
+                <div className="p-5 bg-gradient-to-br from-[#06150E] via-[#091D14] to-[#040B08] space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-[#059669]/25 border border-[#10B981]/40 text-[11px] font-semibold text-emerald-300">
+                      Audio Stream · Synchronized Transcription
+                    </span>
+                    <span className="font-mono text-xs text-[#F5C451] tabular-nums">
+                      {project.metadata ? formatDurationHuman(project.metadata.duration) : 'Audio'}
+                    </span>
                   </div>
-                )}
-              </div>
+                  <audio
+                    ref={videoRef as React.RefObject<HTMLAudioElement | null>}
+                    src={project.audioUrl || project.sourceUrl}
+                    controls
+                    preload="metadata"
+                    className="w-full h-10"
+                  />
+                </div>
+              ) : (
+                <div className="aspect-video bg-black relative">
+                  {project.sourceUrl && !videoError ? (
+                    <video
+                      ref={videoRef}
+                      src={project.sourceUrl}
+                      poster={project.thumbnailUrl}
+                      controls
+                      playsInline
+                      preload="metadata"
+                      onError={() => setVideoError(true)}
+                      className="w-full h-full object-contain"
+                    />
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center relative text-center p-4">
+                      {project.thumbnailUrl && (
+                        <img
+                          src={project.thumbnailUrl}
+                          alt={project.name}
+                          className="absolute inset-0 w-full h-full object-cover opacity-35"
+                        />
+                      )}
+                      <div className="relative z-10 px-4 py-2.5 rounded-lg bg-black/75 border border-[#D4AF37]/25 text-xs text-zinc-200 max-w-md">
+                        {project.browserProxyStatus === 'transcoding'
+                          ? 'Converting source video to browser-playable H.264 preview in background — AI analysis continues at full speed.'
+                          : 'Browser cannot decode the raw source codec directly; generated MP4 clips are encoded in standard H.264/AAC.'}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

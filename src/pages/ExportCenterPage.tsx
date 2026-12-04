@@ -192,14 +192,16 @@ export function ExportCenterPage({
   const handleDownloadSubtitle = async (
     clipId: string,
     clipTitle: string,
-    format: 'srt' | 'vtt' | 'ass'
+    format: 'srt' | 'vtt' | 'txt' | 'json' | 'ass'
   ) => {
     setDownloadError(null);
     setDownloadNotice(null);
     const key = `${clipId}_${format}`;
     setDownloadingSubKey(key);
     try {
-      const res = await api.downloadClipSubtitleFile(project.id, clipId, format, clipTitle);
+      const res = await api.downloadClipSubtitleFile(project.id, clipId, format, clipTitle, {
+        includeTimestamps: true,
+      });
       setDownloadNotice(`Downloaded ${res.filename} (${formatBytes(res.fileSize)})`);
     } catch (err) {
       setDownloadError(err instanceof Error ? err.message : `.${format.toUpperCase()} download failed.`);
@@ -501,6 +503,32 @@ export function ExportCenterPage({
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-[#F5C451]" />
                     ) : null}
                     VTT
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadSubtitle(clip.id, clip.title, 'txt')}
+                    disabled={downloadingSubKey !== null}
+                    title="Download plain text transcript (.TXT)"
+                    className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg bg-[#0C1510] hover:bg-[#132219] border border-[#10B981]/28 text-xs text-emerald-200 whitespace-nowrap disabled:opacity-50"
+                  >
+                    {downloadingSubKey === `${clip.id}_txt` ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#10B981]" />
+                    ) : null}
+                    TXT
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadSubtitle(clip.id, clip.title, 'json')}
+                    disabled={downloadingSubKey !== null}
+                    title="Download structured timestamp JSON (.JSON)"
+                    className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg bg-[#0C1510] hover:bg-[#132219] border border-[#10B981]/28 text-xs text-emerald-200 whitespace-nowrap disabled:opacity-50"
+                  >
+                    {downloadingSubKey === `${clip.id}_json` ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#10B981]" />
+                    ) : null}
+                    JSON
                   </button>
 
                   <button

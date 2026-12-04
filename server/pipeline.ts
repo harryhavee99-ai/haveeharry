@@ -23,6 +23,8 @@ import {
   createNeutralColorGrading,
   getCaptionPreset,
   getVisualStylePreset,
+  isAudioFilenameOrMime,
+  isAudioProject,
 } from '../shared/presets.ts';
 import { store } from './store.ts';
 import { logBackendError } from './logger.ts';
@@ -191,12 +193,20 @@ export async function probeVideoFile(filePath: string): Promise<VideoMetadata> {
         height?: number;
         r_frame_rate?: string;
         avg_frame_rate?: string;
+        disposition?: { attached_pic?: number };
         tags?: Record<string, string>;
       }>;
     };
 
-    const videoStream = data.streams?.find((s) => s.codec_type === 'video');
+    const imageCodecs = new Set(['mjpeg', 'png', 'bmp', 'webp', 'gif', 'tiff']);
+    const videoStream = data.streams?.find(
+      (s) =>
+        s.codec_type === 'video' &&
+        s.disposition?.attached_pic !== 1 &&
+        !imageCodecs.has((s.codec_name || '').toLowerCase())
+    );
     const audioStream = data.streams?.find((s) => s.codec_type === 'audio');
+    const isAudioOnly = isAudioFilenameOrMime(filePath) || (!videoStream && Boolean(audioStream));
 
     let duration =
       parseDurationValue(data.format?.duration) ||
@@ -205,6 +215,7 @@ export async function probeVideoFile(filePath: string): Promise<VideoMetadata> {
       parseDurationValue(videoStream?.tags?.DURATION) ||
       parseDurationValue(videoStream?.tags?.duration) ||
       parseDurationValue(audioStream?.tags?.DURATION) ||
+      parseDurationValue(audioStream?.tags?.duration) ||
       parseDurationValue(data.format?.tags?.DURATION) ||
       parseDurationValue(data.format?.tags?.duration);
 
@@ -212,7 +223,7 @@ export async function probeVideoFile(filePath: string): Promise<VideoMetadata> {
       const stderrProbe = await probeMediaViaFFmpegStderr(filePath);
       if (stderrProbe.duration > 0) {
         duration = stderrProbe.duration;
-      } else if (videoStream) {
+      } else {
         duration = await probeDurationFallbackWithFFmpeg(filePath);
       }
     }
@@ -231,33 +242,34 @@ export async function probeVideoFile(filePath: string): Promise<VideoMetadata> {
     const rawBitrate = Number(data.format?.bit_rate || 0);
     return {
       duration: Number.isFinite(duration) && duration > 0 ? duration : 30,
-      width: videoStream?.width || 1920,
-      height: videoStream?.height || 1080,
-      fps: Math.min(120, Math.max(10, Number.isFinite(fps) ? fps : 30)),
-      codec: videoStream?.codec_name || 'h264',
+      width: isAudioOnly ? 1080 : videoStream?.width || 1920,
+      height: isAudioOnly ? 1920 : videoStream?.height || 1080,
+      fps: isAudioOnly ? 30 : Math.min(120, Math.max(10, Number.isFinite(fps) ? fps : 30)),
+      codec: isAudioOnly ? 'audio_only' : videoStream?.codec_name || 'h264',
       pixFmt: videoStream?.pix_fmt || 'yuv420p',
-      audioCodec: audioStream?.codec_name || 'aac',
+      audioCodec: audioStream?.codec_name || (isAudioOnly ? 'mp3' : 'aac'),
       bitrate: Number.isFinite(rawBitrate) ? rawBitrate : 0,
       fileSize: stat.size,
     };
   } catch {
     // Automatic fallback to FFmpeg -i stderr probing so uploads NEVER fail even if ffprobe is unavailable or errors
     const fallback = await probeMediaViaFFmpegStderr(filePath);
+    const isAudioOnly = isAudioFilenameOrMime(filePath);
     let dur = fallback.duration;
     if (dur <= 0) {
       dur = await probeDurationFallbackWithFFmpeg(filePath);
     }
     if (dur <= 0) {
-      dur = Math.max(15, Math.min(3600, Math.round(stat.size / (350 * 1024)) || 30));
+      dur = Math.max(15, Math.min(3600, Math.round(stat.size / (isAudioOnly ? 24 * 1024 : 350 * 1024)) || 30));
     }
     return {
       duration: dur,
-      width: fallback.width || 1920,
-      height: fallback.height || 1080,
-      fps: fallback.fps || 30,
-      codec: fallback.codec || 'h264',
+      width: isAudioOnly ? 1080 : fallback.width || 1920,
+      height: isAudioOnly ? 1920 : fallback.height || 1080,
+      fps: isAudioOnly ? 30 : fallback.fps || 30,
+      codec: isAudioOnly ? 'audio_only' : fallback.codec || 'h264',
       pixFmt: fallback.pixFmt || 'yuv420p',
-      audioCodec: fallback.audioCodec || 'aac',
+      audioCodec: fallback.audioCodec !== 'none' ? fallback.audioCodec : isAudioOnly ? 'mp3' : 'aac',
       bitrate: fallback.bitrate || 0,
       fileSize: stat.size,
     };
@@ -1829,29 +1841,38 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
       updateStage(project, 'probe', {
         status: 'running',
         progress: 25,
-        detail: 'Validating video file and running FFprobe stream inspection...',
+        detail: isAudioProject(project)
+          ? 'Validating audio file and inspecting audio stream...'
+          : 'Validating video file and running FFprobe stream inspection...',
       });
       const meta = await probeVideoFile(project.sourcePath);
       if (meta.duration <= 0) {
-        throw new Error('Could not read valid video duration from uploaded file.');
+        throw new Error('Could not read valid media duration from uploaded file.');
       }
       project.metadata = meta;
-
-      const thumbPath = path.join(projectDir, 'thumb.jpg');
-      if (!fs.existsSync(thumbPath)) {
-        try {
-          await extractThumbnail(project.sourcePath, thumbPath, Math.min(2, meta.duration * 0.15));
-        } catch {
-          // non-fatal
-        }
+      if (meta.codec === 'audio_only' || isAudioFilenameOrMime(project.originalFilename, project.mimeType)) {
+        project.mediaType = 'audio';
       }
-      if (fs.existsSync(thumbPath) && fs.statSync(thumbPath).size > 0) {
-        project.thumbnailUrl = `/media/projects/${projectId}/thumb.jpg`;
+
+      if (!isAudioProject(project)) {
+        const thumbPath = path.join(projectDir, 'thumb.jpg');
+        if (!fs.existsSync(thumbPath)) {
+          try {
+            await extractThumbnail(project.sourcePath, thumbPath, Math.min(2, meta.duration * 0.15));
+          } catch {
+            // non-fatal
+          }
+        }
+        if (fs.existsSync(thumbPath) && fs.statSync(thumbPath).size > 0) {
+          project.thumbnailUrl = `/media/projects/${projectId}/thumb.jpg`;
+        }
       }
       updateStage(project, 'probe', {
         status: 'completed',
         progress: 100,
-        detail: `${meta.width}x${meta.height} · ${meta.fps} FPS · ${Math.round(meta.duration)}s · ${meta.codec.toUpperCase()}`,
+        detail: isAudioProject(project)
+          ? `Audio Track · ${Math.round(meta.duration)}s · ${(meta.audioCodec || 'AUDIO').toUpperCase()}`
+          : `${meta.width}x${meta.height} · ${meta.fps} FPS · ${Math.round(meta.duration)}s · ${meta.codec.toUpperCase()}`,
       });
     }
 
@@ -1923,23 +1944,35 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
     }
 
     const isCaptionsOnly = project.analysisConfig.mode === 'captions_only';
+    const isAudioOnlyProject = isAudioProject(project);
 
     // STAGE 3: Silence Detection, Audio Energy Dynamics, Scene Cuts & Keyframe Sampling
     activeStage = 'signal_analysis';
     const signalStage = project.pipelineStages.find((s) => s.key === 'signal_analysis');
     let sampledKeyframes: Array<{ time: number; filePath: string; filename: string }> = [];
-    if (isCaptionsOnly) {
+    if (isCaptionsOnly || isAudioOnlyProject) {
       updateStage(project, 'signal_analysis', {
         status: 'running',
         progress: 40,
         detail: 'Detecting exact voiceover speech onsets & breath pauses for frame-accurate caption sync...',
       });
-      const silences = meta.audioCodec !== 'none' ? await detectSilences(project.sourcePath, -29, 0.16) : [];
+      const [silences, audioEnergy] = await Promise.all([
+        meta.audioCodec !== 'none' ? detectSilences(project.sourcePath, -29, 0.16) : Promise.resolve([]),
+        !isCaptionsOnly && meta.audioCodec !== 'none'
+          ? analyzeAudioEnergy(project.sourcePath, meta.duration)
+          : Promise.resolve([]),
+      ]);
       project.silences = silences;
+      if (audioEnergy.length > 0) {
+        project.audioEnergy = audioEnergy;
+      }
+      if (isAudioOnlyProject) {
+        project.scenes = [];
+      }
       updateStage(project, 'signal_analysis', {
         status: 'completed',
         progress: 100,
-        detail: `Mapped ${silences.length} acoustic speech pauses for high-end voiceover sync (full original video preserved)`,
+        detail: `Mapped ${silences.length} acoustic speech pauses for high-end voiceover sync`,
       });
     } else if (!signalStage || signalStage.status !== 'completed') {
       updateStage(project, 'signal_analysis', {
@@ -2170,7 +2203,13 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
     // STAGE 5: Visual Framing & Active Speaker Detection
     activeStage = 'visual_framing';
     const framingStage = project.pipelineStages.find((s) => s.key === 'visual_framing');
-    if (!framingStage || framingStage.status !== 'completed') {
+    if (isAudioOnlyProject) {
+      updateStage(project, 'visual_framing', {
+        status: 'completed',
+        progress: 100,
+        detail: 'Audio-only source — studio audiogram canvas configured (1080×1920)',
+      });
+    } else if (!framingStage || framingStage.status !== 'completed') {
       updateStage(project, 'visual_framing', {
         status: 'running',
         progress: 35,
@@ -2546,7 +2585,7 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
       for (let i = 0; i < project.clips.length; i++) {
         const clip = project.clips[i];
         const clipThumbPath = path.join(clipsDir, clip.id, 'thumb.jpg');
-        if (!fs.existsSync(clipThumbPath)) {
+        if (!isAudioOnlyProject && !fs.existsSync(clipThumbPath)) {
           const sampleTime = clip.startTime + Math.min(2, clip.duration * 0.25);
           try {
             await extractThumbnail(project.sourcePath, clipThumbPath, sampleTime);

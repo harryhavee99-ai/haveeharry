@@ -18,6 +18,8 @@ import {
   Zap,
   Globe,
   Waves,
+  Music,
+  Volume2,
 } from 'lucide-react';
 import type {
   AnalysisConfig,
@@ -30,10 +32,16 @@ import type {
   ProcessingMode,
   ProjectRecord,
 } from '../../shared/types.ts';
-import { CAPTION_PRESETS, SUPPORTED_LANGUAGES, VISUAL_STYLE_PRESETS } from '../../shared/presets.ts';
+import {
+  CAPTION_PRESETS,
+  SUPPORTED_LANGUAGES,
+  VISUAL_STYLE_PRESETS,
+  isAudioFilenameOrMime,
+  isAudioProject,
+} from '../../shared/presets.ts';
 import { api } from '../lib/api.ts';
 import { uploadManager, useUploadManager } from '../lib/uploadManager.ts';
-import { formatBytes, formatDurationHuman } from '../lib/format.ts';
+import { formatBytes, formatDurationHuman, formatTimestamp } from '../lib/format.ts';
 
 interface UploadPageProps {
   settings: AppSettings;
@@ -88,6 +96,13 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
   const [localPreviewUrl, setLocalPreviewUrl] = useState<string | undefined>(undefined);
   const [repairingPreview, setRepairingPreview] = useState(false);
 
+  // Audio preview player state for uploaded standalone audio files
+  const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
+  const [audioPlaying, setAudioPlaying] = useState(false);
+  const [audioCurrentTime, setAudioCurrentTime] = useState(0);
+  const [audioDuration, setAudioDuration] = useState(0);
+  const [audioPlaybackRate, setAudioPlaybackRate] = useState(1);
+
   // Transcript-to-Animated-Captions Studio state
   const [transcriptTitle, setTranscriptTitle] = useState('SkaDoosh Animated Captions');
   const [transcriptFilename, setTranscriptFilename] = useState<string | undefined>(undefined);
@@ -134,15 +149,20 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
   const uploadedProject = uploadState.completedProject;
   const displayError = localError || uploadState.error;
   const hasActiveUploadCard = Boolean(uploadState.fileName && uploadInfo && !uploadedProject);
+  const isUploadingAudio = Boolean(uploadState.fileName && isAudioFilenameOrMime(uploadState.fileName));
+  const isUploadedAudio = isAudioProject(uploadedProject);
 
   useEffect(() => {
     setPreviewError(false);
     setSkipLocalBlob(false);
     setLocalPreviewUrl(undefined);
+    setAudioPlaying(false);
+    setAudioCurrentTime(0);
+    setAudioDuration(uploadedProject?.metadata?.duration || 0);
   }, [uploadedProject?.id, uploadedProject?.sourceUrl]);
 
   const handleEnsureUploadH264Preview = async (force = true) => {
-    if (!uploadedProject || repairingPreview) return;
+    if (!uploadedProject || repairingPreview || isAudioProject(uploadedProject)) return;
     setRepairingPreview(true);
     try {
       const res = await api.ensureBrowserPreview(uploadedProject.id, force);
@@ -158,7 +178,7 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
   };
 
   useEffect(() => {
-    if (!uploadedProject) return;
+    if (!uploadedProject || isAudioProject(uploadedProject)) return;
     const effectiveUrl = localPreviewUrl || uploadedProject.sourceUrl;
     if (!effectiveUrl || uploadedProject.browserProxyStatus === 'transcoding') {
       const timer = setInterval(async () => {
@@ -183,9 +203,18 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
     const lower = file.name.toLowerCase();
     const dotIdx = lower.lastIndexOf('.');
     const ext = dotIdx >= 0 ? lower.slice(dotIdx) : '';
-    const isVideoMime = Boolean(file.type && (file.type.startsWith('video/') || file.type === 'application/mp4'));
-    if (!isVideoMime && ext && BLOCKED_NON_MEDIA_EXTENSIONS.has(ext)) {
-      setLocalError(`Unsupported non-video file (${ext}). Please select a video file (MP4, MOV, MKV, WebM, AVI, TS, 3GP, WMV, or any video format).`);
+    const isAudioFile = isAudioFilenameOrMime(file.name, file.type);
+    const isMediaMime = Boolean(
+      file.type &&
+        (file.type.startsWith('video/') ||
+          file.type.startsWith('audio/') ||
+          file.type === 'application/mp4' ||
+          file.type === 'application/ogg')
+    );
+    if (!isMediaMime && !isAudioFile && ext && BLOCKED_NON_MEDIA_EXTENSIONS.has(ext)) {
+      setLocalError(
+        `Unsupported file format (${ext}). Please select a valid video or audio file (.mp4, .mov, .mkv, .webm, .mp3, .wav, .m4a, .aac, .ogg).`
+      );
       return;
     }
     if (file.size <= 0) {
@@ -193,8 +222,18 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
       return;
     }
 
+    const nextMode: ProcessingMode = isAudioFile ? 'captions_only' : (config.mode || 'auto_clips');
+    if (isAudioFile && config.mode !== 'captions_only') {
+      setConfig((c) => ({
+        ...c,
+        mode: 'captions_only',
+        aspectRatio: 'original',
+      }));
+    }
+
     uploadManager.startUpload(file, {
       ...config,
+      mode: nextMode,
       targetClipDuration: effectiveClipDuration,
     });
   };
@@ -315,9 +354,9 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl font-bold text-white">Upload Video</h1>
+          <h1 className="font-display text-2xl font-bold text-white">Upload Video or Audio</h1>
           <p className="mt-1 text-sm text-zinc-400">
-            Upload videos of any duration and any file size (MP4, MOV, MKV, WebM, AVI, and more). Uploads keep running in the background while you explore any other page.
+            Upload videos (<span className="text-zinc-200 font-mono">MP4, MOV, MKV, WebM, AVI</span>) or standalone audio files (<span className="text-emerald-300 font-mono">MP3, WAV, M4A, AAC, OGG</span>) to generate time-synced captions &amp; viral clips.
           </p>
         </div>
 
@@ -345,7 +384,7 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
       )}
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        {/* Left: Dropzone / Progress / Video Preview */}
+        {/* Left: Dropzone / Progress / Video or Audio Preview */}
         <div className="xl:col-span-7 space-y-5">
           {!hasActiveUploadCard && !uploadedProject && (
             <div
@@ -374,7 +413,7 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="video/*,.mp4,.mkv,.mov,.webm,.m4v,.avi,.flv,.ts,.3gp,.3g2,.wmv,.asf,.mpeg,.mpg,.mts,.m2ts,.ogv,.ogg,.vob,.f4v,.divx,.mxf,.rm,.rmvb"
+                accept="video/*,audio/*,audio/mp3,audio/mpeg,audio/wav,audio/m4a,audio/ogg,audio/aac,.mp4,.mkv,.mov,.webm,.m4v,.avi,.flv,.ts,.3gp,.3g2,.wmv,.asf,.mpeg,.mpg,.mts,.m2ts,.ogv,.ogg,.vob,.f4v,.divx,.mxf,.rm,.rmvb,.mp3,.wav,.m4a,.aac,.flac,.opus,.wma,.aiff"
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
@@ -387,34 +426,43 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
                   <UploadCloud className="w-7 h-7" />
                 </div>
                 <h2 className="font-display text-lg font-semibold text-white">
-                  Drag and drop your video file here
+                  Drag and drop your video or audio file here
                 </h2>
                 <p className="mt-2 text-sm text-zinc-400 max-w-md mx-auto">
-                  Or click to browse local files · Any length &amp; any file size · High-Speed 3x Parallel 4 MB Multi-Stream Engine
+                  Or click to browse local files · Video &amp; Audio supported · Any length &amp; file size
                 </p>
                 <div className="mt-4 flex flex-wrap items-center justify-center gap-1.5">
                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-[#059669]/20 border border-[#10B981]/35 text-[11px] font-medium text-emerald-300">
-                    <Zap className="w-3 h-3 text-[#F5C451]" /> 3× Parallel Streams (4 MB Chunks)
+                    <Film className="w-3 h-3 text-[#F5C451]" /> Video: MP4 · MOV · MKV · WebM · AVI
+                  </span>
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-[#059669]/20 border border-[#D4AF37]/40 text-[11px] font-medium text-[#F5C451]">
+                    <Music className="w-3 h-3 text-emerald-300" /> Audio: MP3 · WAV · M4A · AAC · OGG
                   </span>
                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-[#0E1913] border border-[#D4AF37]/25 text-[11px] font-medium text-zinc-200">
-                    <Globe className="w-3 h-3 text-[#F5C451]" /> Hinglish · Roman Urdu · اردو · English
+                    <Globe className="w-3 h-3 text-[#F5C451]" /> Hinglish · Roman Urdu · اردو · हिंदी · English
                   </span>
                 </div>
-                <div className="mt-5 pt-4 border-t border-[#D4AF37]/15 flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-xs font-mono text-[#F5C451]">
+                <div className="mt-5 pt-4 border-t border-[#D4AF37]/15 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs font-mono text-[#F5C451]">
                   <span>MP4</span>
-                  <span className="text-zinc-600" aria-hidden="true">·</span>
-                  <span>MKV</span>
                   <span className="text-zinc-600" aria-hidden="true">·</span>
                   <span>MOV</span>
                   <span className="text-zinc-600" aria-hidden="true">·</span>
+                  <span>MKV</span>
+                  <span className="text-zinc-600" aria-hidden="true">·</span>
                   <span>WebM</span>
                   <span className="text-zinc-600" aria-hidden="true">·</span>
-                  <span>M4V</span>
+                  <span className="text-emerald-300">MP3</span>
                   <span className="text-zinc-600" aria-hidden="true">·</span>
-                  <span>AVI</span>
+                  <span className="text-emerald-300">WAV</span>
+                  <span className="text-zinc-600" aria-hidden="true">·</span>
+                  <span className="text-emerald-300">M4A</span>
+                  <span className="text-zinc-600" aria-hidden="true">·</span>
+                  <span className="text-emerald-300">AAC</span>
+                  <span className="text-zinc-600" aria-hidden="true">·</span>
+                  <span className="text-emerald-300">OGG</span>
                 </div>
                 <p className="mt-2 text-[11px] text-zinc-500">
-                  MKV and MOV files are automatically prepared for instant browser preview while preserving the original master for HD/4K rendering.
+                  Automatically detects video vs. audio files — generates word-level time-synced captions with instant .SRT, .VTT, .TXT, .JSON &amp; MP4 export.
                 </p>
               </div>
             </div>
@@ -426,7 +474,7 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
               <div className="flex items-start justify-between gap-4">
                 <div className="flex items-center gap-3 min-w-0">
                   <div className="w-10 h-10 rounded-lg bg-[#0E1913] border border-[#D4AF37]/25 flex items-center justify-center text-[#F5C451] shrink-0">
-                    <Film className="w-5 h-5" />
+                    {isUploadingAudio ? <Music className="w-5 h-5" /> : <Film className="w-5 h-5" />}
                   </div>
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
@@ -435,12 +483,13 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
                       </span>
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#059669]/25 border border-[#10B981]/40 font-mono text-[10px] font-semibold text-emerald-300 shrink-0">
                         <Zap className="w-2.5 h-2.5 text-[#F5C451]" />
-                        {uploadInfo.parallelStreams ?? 3}× TURBO
+                        {isUploadingAudio ? 'AUDIO UPLOAD' : `${uploadInfo.parallelStreams ?? 3}× TURBO`}
                       </span>
                     </div>
                     <div className="text-xs text-zinc-400 tabular-nums mt-0.5">
+                      {isUploadingAudio ? 'Uploading audio... ' : ''}
                       {formatBytes(uploadInfo.uploadedBytes)} / {formatBytes(uploadInfo.totalBytes)} ·{' '}
-                      {uploadInfo.completedChunks ?? uploadInfo.chunkIndex} of {uploadInfo.totalChunks} chunks verified (4 MB/chunk)
+                      {uploadInfo.completedChunks ?? uploadInfo.chunkIndex} of {uploadInfo.totalChunks} chunks verified
                     </div>
                   </div>
                 </div>
@@ -481,9 +530,9 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
                   </div>
                 </div>
                 <div className="p-2.5 rounded-lg bg-[#09130E] border border-[#D4AF37]/15">
-                  <div className="text-[10px] uppercase tracking-wider text-zinc-500">Parallel Streams</div>
+                  <div className="text-[10px] uppercase tracking-wider text-zinc-500">Media Mode</div>
                   <div className="mt-0.5 font-mono text-xs font-semibold text-zinc-200 tabular-nums">
-                    {uploadInfo.activeWorkers ?? 1} active / {uploadInfo.parallelStreams ?? 3} max
+                    {isUploadingAudio ? 'Audio Track' : `${uploadInfo.activeWorkers ?? 1} / ${uploadInfo.parallelStreams ?? 3} Streams`}
                   </div>
                 </div>
               </div>
@@ -495,12 +544,16 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
                     : uploadInfo.state === 'verifying'
                       ? 'Verifying all uploaded chunks on server disk...'
                       : uploadInfo.state === 'assembling'
-                        ? 'Stream-assembling video & probing media streams with FFprobe...'
+                        ? isUploadingAudio
+                          ? 'Assembling audio file & probing audio duration...'
+                          : 'Stream-assembling video & probing media streams with FFprobe...'
                         : uploadInfo.state === 'paused'
                           ? 'Upload paused — click Resume Upload to continue from last verified chunk'
                           : uploadInfo.state === 'error'
                             ? `Upload interrupted: ${uploadInfo.error}`
-                            : `Streaming via ${uploadInfo.parallelStreams ?? 3} concurrent workers · Elapsed ${uploadInfo.elapsedSeconds ?? 0}s`}
+                            : isUploadingAudio
+                              ? `Uploading audio... · Elapsed ${uploadInfo.elapsedSeconds ?? 0}s`
+                              : `Streaming via ${uploadInfo.parallelStreams ?? 3} concurrent workers · Elapsed ${uploadInfo.elapsedSeconds ?? 0}s`}
                 </span>
                 <div className="flex flex-wrap items-center gap-2">
                   <label className="cursor-pointer inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#0E1913] hover:bg-[#14241B] border border-[#10B981]/35 text-xs font-medium text-emerald-200">
@@ -508,7 +561,7 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
                     Replace File
                     <input
                       type="file"
-                      accept="video/*,.mp4,.mkv,.mov,.webm,.m4v,.avi,.flv,.ts,.3gp,.3g2,.wmv,.asf,.mpeg,.mpg,.mts,.m2ts,.ogv,.ogg,.vob,.f4v,.divx,.mxf,.rm,.rmvb"
+                      accept="video/*,audio/*,audio/mp3,audio/mpeg,audio/wav,audio/m4a,audio/ogg,audio/aac,.mp4,.mkv,.mov,.webm,.m4v,.avi,.flv,.ts,.3gp,.3g2,.wmv,.asf,.mpeg,.mpg,.mts,.m2ts,.ogv,.ogg,.vob,.f4v,.divx,.mxf,.rm,.rmvb,.mp3,.wav,.m4a,.aac,.flac,.opus,.wma,.aiff"
                       className="hidden"
                       onChange={(e) => {
                         const file = e.target.files?.[0];
@@ -548,8 +601,218 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
             </div>
           )}
 
-          {/* Uploaded Video Preview & Probed Metadata — Displays in Original Source Size & Aspect Ratio with Multi-Aspect Review Switcher */}
+          {/* Uploaded Media Preview (Automatically switches between Audio Player UI and Video Player UI) */}
           {uploadedProject && (() => {
+            if (isUploadedAudio) {
+              const audioSrc =
+                (!skipLocalBlob && uploadState.localObjectUrl) ||
+                localPreviewUrl ||
+                uploadedProject.audioUrl ||
+                uploadedProject.sourceUrl;
+              const effectiveDur = Math.max(1, audioDuration || uploadedProject.metadata?.duration || 30);
+              const progressPct = Math.min(100, Math.max(0, (audioCurrentTime / effectiveDur) * 100));
+
+              return (
+                <div className="rounded-xl studio-panel overflow-hidden border border-[#10B981]/35">
+                  <div className="px-4 py-2.5 bg-[#09140E] border-b border-[#D4AF37]/20 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-300">
+                      <Volume2 className="w-3.5 h-3.5 text-[#F5C451]" />
+                      Audio Studio Preview · {(uploadedProject.originalContainer || 'AUDIO').toUpperCase()} ({(uploadedProject.metadata?.audioCodec || 'MP3').toUpperCase()})
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-[#059669]/20 border border-[#10B981]/35 font-mono text-[10px] font-semibold text-[#F5C451]">
+                      Audio Mode Active · Time-Synced Caption Engine
+                    </span>
+                  </div>
+
+                  {audioSrc && (
+                    <audio
+                      ref={audioPreviewRef}
+                      src={audioSrc}
+                      preload="metadata"
+                      onLoadedMetadata={(e) => {
+                        const d = e.currentTarget.duration;
+                        if (Number.isFinite(d) && d > 0) setAudioDuration(d);
+                      }}
+                      onTimeUpdate={(e) => setAudioCurrentTime(e.currentTarget.currentTime)}
+                      onPlay={() => setAudioPlaying(true)}
+                      onPause={() => setAudioPlaying(false)}
+                      onEnded={() => setAudioPlaying(false)}
+                      onError={() => {
+                        if (!skipLocalBlob && uploadState.localObjectUrl) {
+                          setSkipLocalBlob(true);
+                        }
+                      }}
+                      className="hidden"
+                    />
+                  )}
+
+                  <div className="bg-gradient-to-b from-[#06120C] via-[#091A12] to-[#050A07] p-6 space-y-5">
+                    {/* Animated Waveform Visualizer */}
+                    <div
+                      onClick={(e) => {
+                        const el = audioPreviewRef.current;
+                        if (!el) return;
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                        el.currentTime = ratio * effectiveDur;
+                        setAudioCurrentTime(el.currentTime);
+                      }}
+                      className="cursor-pointer h-28 rounded-xl bg-[#040906]/90 border border-[#D4AF37]/25 px-4 py-3 flex items-center justify-between gap-1 relative overflow-hidden"
+                      title="Click anywhere on the waveform to seek audio"
+                    >
+                      {Array.from({ length: 56 }, (_, idx) => {
+                        const barPct = (idx / 56) * 100;
+                        const isPlayed = barPct <= progressPct;
+                        const waveHeight =
+                          20 +
+                          Math.round(
+                            72 *
+                              Math.abs(
+                                Math.sin(idx * 0.43 + (audioPlaying ? audioCurrentTime * 4 : 0)) *
+                                  Math.cos(idx * 0.21)
+                              )
+                          );
+                        return (
+                          <div
+                            key={idx}
+                            style={{ height: `${waveHeight}%` }}
+                            className={`flex-1 min-w-[2px] rounded-full transition-all duration-150 ${
+                              isPlayed
+                                ? 'bg-gradient-to-t from-[#059669] via-[#10B981] to-[#F5C451]'
+                                : 'bg-emerald-950/80 hover:bg-emerald-800/60'
+                            }`}
+                          />
+                        );
+                      })}
+                    </div>
+
+                    {/* Responsive Audio Player Controls: Play/Pause, Seek Bar, Timestamp, Speed */}
+                    <div className="space-y-3 bg-[#09140E] p-4 rounded-xl border border-[#D4AF37]/20">
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const el = audioPreviewRef.current;
+                            if (!el) return;
+                            if (el.paused) {
+                              void el.play();
+                            } else {
+                              el.pause();
+                            }
+                          }}
+                          className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#059669] to-[#10B981] hover:brightness-110 text-white flex items-center justify-center shadow-md shrink-0"
+                          aria-label={audioPlaying ? 'Pause audio' : 'Play audio'}
+                        >
+                          {audioPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
+                        </button>
+
+                        <div className="flex-1 space-y-1">
+                          <input
+                            type="range"
+                            min={0}
+                            max={effectiveDur}
+                            step={0.05}
+                            value={Math.min(effectiveDur, audioCurrentTime)}
+                            onChange={(e) => {
+                              const nextTime = Number(e.target.value);
+                              setAudioCurrentTime(nextTime);
+                              if (audioPreviewRef.current) {
+                                audioPreviewRef.current.currentTime = nextTime;
+                              }
+                            }}
+                            className="w-full accent-[#10B981] cursor-pointer h-1.5 rounded-lg"
+                            aria-label="Seek audio position"
+                          />
+                          <div className="flex items-center justify-between font-mono text-[11px] text-zinc-400 tabular-nums">
+                            <span className="text-emerald-300 font-semibold">
+                              {formatTimestamp(audioCurrentTime)}
+                            </span>
+                            <span>{formatTimestamp(effectiveDur)}</span>
+                          </div>
+                        </div>
+
+                        {/* Playback Speed Control */}
+                        <div className="flex items-center gap-1 bg-[#050A07] px-2 py-1 rounded-lg border border-[#D4AF37]/25">
+                          <span className="text-[10px] text-zinc-400">Speed</span>
+                          <select
+                            value={audioPlaybackRate}
+                            onChange={(e) => {
+                              const rate = Number(e.target.value) || 1;
+                              setAudioPlaybackRate(rate);
+                              if (audioPreviewRef.current) {
+                                audioPreviewRef.current.playbackRate = rate;
+                              }
+                            }}
+                            className="bg-transparent font-mono text-xs font-semibold text-[#F5C451] focus:outline-none cursor-pointer"
+                            aria-label="Audio playback speed"
+                          >
+                            <option value={0.5} className="bg-[#09140E]">0.5×</option>
+                            <option value={0.75} className="bg-[#09140E]">0.75×</option>
+                            <option value={1} className="bg-[#09140E]">1.0×</option>
+                            <option value={1.25} className="bg-[#09140E]">1.25×</option>
+                            <option value={1.5} className="bg-[#09140E]">1.5×</option>
+                            <option value={2} className="bg-[#09140E]">2.0×</option>
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="p-5 space-y-4">
+                    <div className="flex items-start justify-between gap-4">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 text-xs font-medium text-emerald-400">
+                          <CheckCircle2 className="w-4 h-4" />
+                          Audio file verified and ready for AI transcription &amp; timestamp alignment
+                        </div>
+                        <h3 className="mt-1 font-display text-base font-semibold text-white truncate">
+                          {uploadedProject.originalFilename}
+                        </h3>
+                      </div>
+                      <button
+                        onClick={() => {
+                          setLocalError(null);
+                          uploadManager.resetForNewUpload();
+                        }}
+                        className="text-xs text-zinc-400 hover:text-white whitespace-nowrap"
+                      >
+                        Upload different file
+                      </button>
+                    </div>
+
+                    {uploadedProject.metadata && (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-white/[0.07] text-xs">
+                        <div>
+                          <div className="text-zinc-500">Duration</div>
+                          <div className="mt-0.5 font-mono font-semibold text-white tabular-nums">
+                            {formatDurationHuman(effectiveDur)}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-zinc-500">Media Type</div>
+                          <div className="mt-0.5 font-mono font-semibold text-emerald-300">
+                            Standalone Audio
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-zinc-500">Audio Codec</div>
+                          <div className="mt-0.5 font-mono font-semibold text-white">
+                            {(uploadedProject.metadata.audioCodec || uploadedProject.originalContainer || 'MP3').toUpperCase()}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-zinc-500">File Size</div>
+                          <div className="mt-0.5 font-mono font-semibold text-white tabular-nums">
+                            {formatBytes(uploadedProject.metadata.fileSize)}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            }
+
             const natW = uploadedProject.metadata?.width && uploadedProject.metadata.width >= 64 ? uploadedProject.metadata.width : 1920;
             const natH = uploadedProject.metadata?.height && uploadedProject.metadata.height >= 64 ? uploadedProject.metadata.height : 1080;
             const natRatio = natW / natH;
@@ -1115,20 +1378,24 @@ export function UploadPage({ settings, onStartAnalysis, onCreateTranscriptProjec
             >
               {startingAnalysis ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
-              ) : processingMode === 'captions_only' ? (
+              ) : isUploadedAudio || processingMode === 'captions_only' ? (
                 <Captions className="w-4 h-4 text-[#FEF3C7]" />
               ) : (
                 <Cpu className="w-4 h-4 text-[#FEF3C7]" />
               )}
               {startingAnalysis
-                ? processingMode === 'captions_only'
-                  ? 'Starting Caption Engine...'
-                  : 'Starting AI Pipeline...'
+                ? isUploadedAudio
+                  ? 'Transcribing audio & syncing timestamps...'
+                  : processingMode === 'captions_only'
+                    ? 'Starting Caption Engine...'
+                    : 'Starting AI Pipeline...'
                 : uploadedProject?.status === 'analyzing'
                   ? 'View Live Processing'
-                  : processingMode === 'captions_only'
-                    ? 'Generate High-End Captions (Original Quality)'
-                    : 'Analyze Video & Generate Clips'}
+                  : isUploadedAudio
+                    ? 'Transcribe Audio & Generate Time-Synced Captions'
+                    : processingMode === 'captions_only'
+                      ? 'Generate High-End Captions (Original Quality)'
+                      : 'Analyze Video & Generate Clips'}
             </button>
           </div>
         </div>

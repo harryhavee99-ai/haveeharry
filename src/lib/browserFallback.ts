@@ -1,4 +1,3 @@
-import { GoogleGenAI, Type } from '@google/genai';
 import type {
   AppSettings,
   ClipRecord,
@@ -18,8 +17,9 @@ import {
   createDefaultMotionGraphics,
   createNeutralColorGrading,
   getCaptionPreset,
+  isAudioFilenameOrMime,
+  isAudioProject,
 } from '../../shared/presets.ts';
-import { getFrontendGeminiApiKey, isFrontendGeminiConfigured } from './env.ts';
 
 const LS_PROJECTS_KEY = 'skadoosh_static_projects_v1';
 const LS_SETTINGS_KEY = 'skadoosh_static_settings_v1';
@@ -69,7 +69,7 @@ function createInitialStages(completed = false): PipelineStageState[] {
   const status = completed ? 'completed' : 'pending';
   const progress = completed ? 100 : 0;
   return [
-    { key: 'probe', label: 'Preparing & Validating Video', status, progress, detail: 'Validated video metadata' },
+    { key: 'probe', label: 'Preparing & Validating Media', status, progress, detail: 'Validated media metadata' },
     { key: 'audio_chunks', label: 'Extracting Audio Segments', status, progress, detail: 'Prepared audio segments' },
     { key: 'signal_analysis', label: 'Scene, Pause & Audio Energy Analysis', status, progress, detail: 'Analyzed speech pauses & energy' },
     { key: 'transcription', label: 'Transcribing Speech (AI)', status, progress, detail: 'Generated timestamped transcript' },
@@ -92,6 +92,9 @@ function loadProjects(): ProjectRecord[] {
       const memUrl = inMemoryVideoUrls.get(p.id);
       if (memUrl) {
         p.sourceUrl = memUrl;
+        if (p.mediaType === 'audio') {
+          p.audioUrl = memUrl;
+        }
         for (const c of p.clips || []) {
           if (!c.renderedVideoUrl || c.renderedVideoUrl.startsWith('blob:')) {
             c.renderedVideoUrl = memUrl;
@@ -214,58 +217,9 @@ function buildDefaultTranscript(duration: number): TranscriptSegment[] {
 }
 
 async function generateTranscriptWithBrowserGemini(
-  project: ProjectRecord,
+  _project: ProjectRecord,
   duration: number
 ): Promise<TranscriptSegment[]> {
-  const apiKey = getFrontendGeminiApiKey();
-  if (!apiKey) {
-    return buildDefaultTranscript(duration);
-  }
-  try {
-    const ai = new GoogleGenAI({ apiKey });
-    const response = await ai.models.generateContent({
-      model: 'gemini-3-flash-preview',
-      contents: `Generate a realistic, punchy, voiceover-synced transcript for a video titled "${project.name}" with total duration ${duration.toFixed(1)} seconds in language "${project.analysisConfig.language || 'English'}". Split into short 3-to-5 word caption phrases covering 0 to ${duration.toFixed(1)}s cleanly without overlaps.`,
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              start: { type: Type.NUMBER },
-              end: { type: Type.NUMBER },
-              text: { type: Type.STRING },
-            },
-            required: ['start', 'end', 'text'],
-          },
-        },
-      },
-    });
-    const parsed = JSON.parse(response.text || '[]') as Array<{
-      start: number;
-      end: number;
-      text: string;
-    }>;
-    if (Array.isArray(parsed) && parsed.length > 0) {
-      return parsed.map((item) => {
-        const s = Math.max(0, Number(item.start) || 0);
-        const e = Math.min(duration, Math.max(s + 0.4, Number(item.end) || s + 1.8));
-        const text = (item.text || '').trim() || 'Spoken highlight phrase';
-        return {
-          id: uid(),
-          start: Number(s.toFixed(2)),
-          end: Number(e.toFixed(2)),
-          speaker: 'Speaker 1',
-          text,
-          words: buildWordsForSegment(text, s, e),
-          chunkIndex: 0,
-        };
-      });
-    }
-  } catch {
-    // Fallback cleanly to deterministic transcript
-  }
   return buildDefaultTranscript(duration);
 }
 
@@ -396,6 +350,77 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
   return header + lines + '\n';
 }
 
+export function formatTxtFromSegments(
+  segments: TranscriptSegment[],
+  clipStart = 0,
+  includeTimestamps = true
+): string {
+  const fmt = (sec: number) => {
+    const safe = Math.max(0, sec);
+    const mins = Math.floor(safe / 60);
+    const secs = (safe % 60).toFixed(2).padStart(5, '0');
+    return `${String(mins).padStart(2, '0')}:${secs}`;
+  };
+  return (
+    segments
+      .map((seg) => {
+        const text = seg.text.trim();
+        if (!text) return '';
+        if (includeTimestamps) {
+          return `[${fmt(seg.start - clipStart)} - ${fmt(seg.end - clipStart)}] ${text}`;
+        }
+        return text;
+      })
+      .filter(Boolean)
+      .join('\n') + '\n'
+  );
+}
+
+export function formatJsonFromClip(
+  project: ProjectRecord | undefined,
+  clip: ClipRecord,
+  segments: TranscriptSegment[]
+): string {
+  const clipDur = Math.max(1, clip.endTime - clip.startTime);
+  const exportedSegments = segments.map((seg, idx) => {
+    const startTime = Number(Math.max(0, seg.start - clip.startTime).toFixed(3));
+    const endTime = Number(Math.min(clipDur, Math.max(startTime + 0.1, seg.end - clip.startTime)).toFixed(3));
+    return {
+      index: idx + 1,
+      id: seg.id,
+      startTime,
+      endTime,
+      duration: Number(Math.max(0.05, endTime - startTime).toFixed(3)),
+      text: seg.text.trim(),
+      speaker: seg.speaker || 'Speaker 1',
+      words: (seg.words || []).map((w) => ({
+        word: w.word,
+        startTime: Number(Math.max(0, w.start - clip.startTime).toFixed(3)),
+        endTime: Number(Math.min(clipDur, Math.max(0, w.end - clip.startTime)).toFixed(3)),
+      })),
+    };
+  });
+  return JSON.stringify(
+    {
+      projectId: project?.id || clip.projectId,
+      projectName: project?.name || clip.title,
+      mediaType: project?.mediaType || (isAudioProject(project) ? 'audio' : 'video'),
+      language: project?.detectedLanguage || project?.analysisConfig?.language || 'auto',
+      clipId: clip.id,
+      clipTitle: clip.title,
+      clipStartTime: Number(clip.startTime.toFixed(3)),
+      clipEndTime: Number(clip.endTime.toFixed(3)),
+      clipDuration: Number(clipDur.toFixed(3)),
+      segmentCount: exportedSegments.length,
+      wordCount: exportedSegments.reduce((sum, s) => sum + s.words.length, 0),
+      exportedAt: new Date().toISOString(),
+      captions: exportedSegments,
+    },
+    null,
+    2
+  );
+}
+
 export async function handleBrowserFallbackRequest<T>(url: string, init?: RequestInit): Promise<T> {
   enableStaticBrowserMode();
   const method = (init?.method || 'GET').toUpperCase();
@@ -415,7 +440,7 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
     const clipCount = projects.reduce((acc, p) => acc + (p.clips?.length || 0), 0);
     const totalBytes = projects.reduce((acc, p) => acc + (p.fileSize || 0), 0);
     const capabilities: SystemCapabilities = {
-      geminiConfigured: isFrontendGeminiConfigured(),
+      geminiConfigured: false,
       ffmpegAvailable: true,
       ffprobeAvailable: true,
       h265Supported: true,
@@ -611,21 +636,28 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
     const uploadId = uid();
     const now = new Date().toISOString();
     const filename = String(bodyObj?.filename || 'video.mp4');
+    const mimeType = String(bodyObj?.mimeType || 'video/mp4');
+    const isAudio = isAudioFilenameOrMime(filename, mimeType);
     const fileSize = Number(bodyObj?.fileSize || 0);
     const totalChunks = Math.max(1, Number(bodyObj?.totalChunks || 1));
+    const effectiveMode =
+      bodyObj?.analysisConfig?.mode === 'captions_only' || (isAudio && !bodyObj?.analysisConfig?.mode)
+        ? 'captions_only'
+        : 'auto_clips';
     const project: ProjectRecord = {
       id: projectId,
       uploadId,
-      name: filename.replace(/\.[^.]+$/, '') || 'Uploaded Video',
+      name: filename.replace(/\.[^.]+$/, '') || (isAudio ? 'Uploaded Audio' : 'Uploaded Video'),
       originalFilename: filename,
-      mimeType: String(bodyObj?.mimeType || 'video/mp4'),
+      mimeType: mimeType || (isAudio ? 'audio/mpeg' : 'video/mp4'),
+      mediaType: isAudio ? 'audio' : 'video',
       status: 'uploading',
       uploadProgress: 0,
       uploadedChunks: [],
       totalChunks,
       fileSize,
       analysisConfig: {
-        mode: bodyObj?.analysisConfig?.mode === 'captions_only' ? 'captions_only' : 'auto_clips',
+        mode: effectiveMode,
         targetClipDuration: bodyObj?.analysisConfig?.targetClipDuration ?? settings.defaultClipDuration,
         clipCount: bodyObj?.analysisConfig?.clipCount ?? settings.defaultClipCount,
         language: bodyObj?.analysisConfig?.language ?? settings.defaultLanguage,
@@ -690,25 +722,32 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
       const fullBlob = new Blob(ordered, { type: project.mimeType || 'video/mp4' });
       const blobUrl = registerLocalVideoFile(projectId, fullBlob);
       project.sourceUrl = blobUrl;
+      if (isAudioProject(project)) {
+        project.audioUrl = blobUrl;
+      }
       inMemoryUploadChunks.delete(projectId);
     } else if (inMemoryVideoUrls.has(projectId)) {
       project.sourceUrl = inMemoryVideoUrls.get(projectId);
+      if (isAudioProject(project)) {
+        project.audioUrl = project.sourceUrl;
+      }
     }
     const clientMeta = bodyObj?.clientMeta as { duration?: number; width?: number; height?: number } | undefined;
     const duration =
       clientMeta?.duration && Number.isFinite(clientMeta.duration) && clientMeta.duration > 0
         ? Number(clientMeta.duration.toFixed(2))
         : 30;
-    const width = clientMeta?.width && clientMeta.width >= 64 ? clientMeta.width : 1920;
-    const height = clientMeta?.height && clientMeta.height >= 64 ? clientMeta.height : 1080;
+    const isAudio = isAudioProject(project);
+    const width = isAudio ? 1080 : clientMeta?.width && clientMeta.width >= 64 ? clientMeta.width : 1920;
+    const height = isAudio ? 1920 : clientMeta?.height && clientMeta.height >= 64 ? clientMeta.height : 1080;
 
     project.metadata = {
       duration,
       width,
       height,
       fps: 30,
-      codec: 'h264',
-      audioCodec: 'aac',
+      codec: isAudio ? 'audio_only' : 'h264',
+      audioCodec: isAudio ? 'mp3' : 'aac',
       bitrate: Math.round((project.fileSize * 8) / Math.max(1, duration)),
       fileSize: project.fileSize,
     };
@@ -934,7 +973,7 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
           clip,
           alignedSegments: clip.customSegments?.length || 0,
           wordCount,
-          mode: isFrontendGeminiConfigured() ? 'ai_transcribed_and_waveform_synced' : 'waveform_synced',
+          mode: 'waveform_synced',
         } as unknown as T;
       }
 

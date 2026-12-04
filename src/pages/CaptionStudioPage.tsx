@@ -297,7 +297,7 @@ export function CaptionStudioPage({
   const [downloadRenderProgress, setDownloadRenderProgress] = useState<number | null>(null);
   const [downloadingSoftSub, setDownloadingSoftSub] = useState(false);
   const [downloadingChroma, setDownloadingChroma] = useState(false);
-  const [downloadingSubtitleFormat, setDownloadingSubtitleFormat] = useState<'srt' | 'vtt' | 'ass' | null>(null);
+  const [downloadingSubtitleFormat, setDownloadingSubtitleFormat] = useState<'srt' | 'vtt' | 'txt' | 'json' | 'ass' | null>(null);
   const [chromaColor, setChromaColor] = useState<'#00FF00' | '#00B140' | '#0047AB' | '#000000'>('#00FF00');
   const [chromaIncludeAudio, setChromaIncludeAudio] = useState(true);
   const [chromaPreviewEnabled, setChromaPreviewEnabled] = useState(false);
@@ -739,12 +739,15 @@ export function CaptionStudioPage({
     }
   };
 
-  const handleDownloadSubtitleFile = async (format: 'srt' | 'vtt' | 'ass') => {
+  const handleDownloadSubtitleFile = async (
+    format: 'srt' | 'vtt' | 'txt' | 'json' | 'ass',
+    options?: { includeTimestamps?: boolean }
+  ) => {
     setErrorMsg(null);
     setDownloadingSubtitleFormat(format);
     try {
       await onSaveClip(project.id, previewClip);
-      const res = await api.downloadClipSubtitleFile(project.id, sourceClip.id, format, sourceClip.title);
+      const res = await api.downloadClipSubtitleFile(project.id, sourceClip.id, format, sourceClip.title, options);
       setFeedback(`Downloaded ${res.filename} (${formatBytes(res.fileSize)}) with voiceover-synced timestamps.`);
       setTimeout(() => setFeedback(null), 3500);
     } catch (err) {
@@ -1359,12 +1362,13 @@ export function CaptionStudioPage({
             </div>
 
             <div className="pt-2 border-t border-[#D4AF37]/12 flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[11px] text-zinc-400">Download Subtitle Files:</span>
-              <div className="flex items-center gap-1.5">
+              <span className="text-[11px] text-zinc-400">Export Captions &amp; Transcripts:</span>
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => void handleDownloadSubtitleFile('srt')}
                   disabled={downloadingSubtitleFormat !== null}
+                  title="Download SubRip Subtitle (.SRT)"
                   className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-[#0C1510] hover:bg-[#132219] border border-[#D4AF37]/25 text-[11px] font-medium text-zinc-100 disabled:opacity-50"
                 >
                   {downloadingSubtitleFormat === 'srt' ? (
@@ -1372,29 +1376,55 @@ export function CaptionStudioPage({
                   ) : (
                     <FileText className="w-3 h-3 text-[#F5C451]" />
                   )}
-                  Download SRT
+                  .SRT
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleDownloadSubtitleFile('vtt')}
                   disabled={downloadingSubtitleFormat !== null}
+                  title="Download WebVTT Subtitle (.VTT)"
                   className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-[#0C1510] hover:bg-[#132219] border border-[#D4AF37]/18 text-[11px] text-zinc-200 disabled:opacity-50"
                 >
                   {downloadingSubtitleFormat === 'vtt' ? (
                     <Loader2 className="w-3 h-3 animate-spin text-[#F5C451]" />
                   ) : null}
-                  VTT
+                  .VTT
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadSubtitleFile('txt', { includeTimestamps: true })}
+                  disabled={downloadingSubtitleFormat !== null}
+                  title="Download Plain Text Transcript (.TXT)"
+                  className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-[#0C1510] hover:bg-[#132219] border border-[#10B981]/30 text-[11px] text-emerald-200 disabled:opacity-50"
+                >
+                  {downloadingSubtitleFormat === 'txt' ? (
+                    <Loader2 className="w-3 h-3 animate-spin text-[#10B981]" />
+                  ) : null}
+                  .TXT
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadSubtitleFile('json')}
+                  disabled={downloadingSubtitleFormat !== null}
+                  title="Download Structured Timestamp JSON (.JSON)"
+                  className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-[#0C1510] hover:bg-[#132219] border border-[#10B981]/30 text-[11px] text-emerald-200 disabled:opacity-50"
+                >
+                  {downloadingSubtitleFormat === 'json' ? (
+                    <Loader2 className="w-3 h-3 animate-spin text-[#10B981]" />
+                  ) : null}
+                  .JSON
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleDownloadSubtitleFile('ass')}
                   disabled={downloadingSubtitleFormat !== null}
+                  title="Download Styled Advanced SubStation Alpha (.ASS)"
                   className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-[#0C1510] hover:bg-[#132219] border border-[#D4AF37]/18 text-[11px] text-zinc-200 disabled:opacity-50"
                 >
                   {downloadingSubtitleFormat === 'ass' ? (
                     <Loader2 className="w-3 h-3 animate-spin text-[#F5C451]" />
                   ) : null}
-                  Styled ASS
+                  .ASS
                 </button>
               </div>
             </div>
@@ -3038,6 +3068,71 @@ export function CaptionStudioPage({
                             >
                               +0.1s
                             </button>
+                            <button
+                              type="button"
+                              title="Split this caption segment into two halves"
+                              disabled={seg.text.trim().split(/\s+/).length < 2}
+                              onClick={() => {
+                                setEditedSegments((prev) => {
+                                  const list = prev ? [...prev] : baseSegments.map((s) => ({ ...s }));
+                                  const cur = list[idx];
+                                  const tokens = cur.text.trim().split(/\s+/);
+                                  if (tokens.length < 2) return list;
+                                  const midWord = Math.ceil(tokens.length / 2);
+                                  const firstText = tokens.slice(0, midWord).join(' ');
+                                  const secondText = tokens.slice(midWord).join(' ');
+                                  const midTime = Number(
+                                    (cur.start + (cur.end - cur.start) * (midWord / tokens.length)).toFixed(3)
+                                  );
+                                  const firstSeg = rebuildWordTimings(
+                                    { ...cur, end: Math.max(cur.start + 0.18, midTime) },
+                                    firstText
+                                  );
+                                  const secondSeg = rebuildWordTimings(
+                                    {
+                                      ...cur,
+                                      id: `${cur.id}_split_${Date.now()}`,
+                                      start: Math.max(cur.start + 0.18, midTime),
+                                      end: Math.max(midTime + 0.18, cur.end),
+                                    },
+                                    secondText
+                                  );
+                                  list.splice(idx, 1, firstSeg, secondSeg);
+                                  return list;
+                                });
+                              }}
+                              className="h-8 px-1.5 rounded bg-[#0E1913] hover:bg-[#16271E] border border-white/10 font-mono text-[10px] text-emerald-300 disabled:opacity-35"
+                            >
+                              Split
+                            </button>
+                            {idx < baseSegments.length - 1 && (
+                              <button
+                                type="button"
+                                title="Merge this caption line with the next caption line"
+                                onClick={() => {
+                                  setEditedSegments((prev) => {
+                                    const list = prev ? [...prev] : baseSegments.map((s) => ({ ...s }));
+                                    if (idx >= list.length - 1) return list;
+                                    const cur = list[idx];
+                                    const nxt = list[idx + 1];
+                                    const mergedText = `${cur.text.trim()} ${nxt.text.trim()}`.trim();
+                                    const mergedSeg = rebuildWordTimings(
+                                      {
+                                        ...cur,
+                                        start: Math.min(cur.start, nxt.start),
+                                        end: Math.max(cur.end, nxt.end),
+                                      },
+                                      mergedText
+                                    );
+                                    list.splice(idx, 2, mergedSeg);
+                                    return list;
+                                  });
+                                }}
+                                className="h-8 px-1.5 rounded bg-[#0E1913] hover:bg-[#16271E] border border-white/10 font-mono text-[10px] text-[#F5C451]"
+                              >
+                                Merge
+                              </button>
+                            )}
                             <button
                               type="button"
                               title="Expand individual word timestamps & add/edit words"

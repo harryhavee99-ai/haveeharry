@@ -41,7 +41,9 @@ import {
   buildClipDownloadFilename,
   ensureCaptionFontCached,
   generateAssSubtitles,
+  generateJsonTranscript,
   generateSrtSubtitles,
+  generateTxtTranscript,
   generateVttSubtitles,
   getClipSegments,
   renderChromaCaptionsMp4,
@@ -50,6 +52,7 @@ import {
   resolveClipMp4Path,
   streamProjectClipsZip,
 } from './server/renderer.ts';
+import { isAudioFilenameOrMime, isAudioProject } from './shared/presets.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -121,6 +124,17 @@ async function ensureBrowserH264Preview(
   const { forceTranscode = false, waitIfFast = true } = options;
   if (!project.sourcePath || !fs.existsSync(project.sourcePath)) {
     return { sourceUrl: project.sourceUrl, status: 'failed' };
+  }
+  if (isAudioProject(project)) {
+    const directAudioUrl =
+      project.audioUrl ||
+      project.sourceUrl ||
+      `/media/projects/${project.id}/${path.basename(project.sourcePath)}`;
+    project.audioUrl = directAudioUrl;
+    project.sourceUrl = directAudioUrl;
+    project.browserProxyStatus = 'ready';
+    store.upsertProject(project);
+    return { sourceUrl: directAudioUrl, status: 'ready' };
   }
 
   const projectDir = store.getProjectDir(project.id);
@@ -434,7 +448,18 @@ async function createServer() {
       ext === '.wmv' ||
       ext === '.mpeg' ||
       ext === '.mpg' ||
-      ext === '.ogv';
+      ext === '.ogv' ||
+      ext === '.mp3' ||
+      ext === '.wav' ||
+      ext === '.m4a' ||
+      ext === '.aac' ||
+      ext === '.ogg' ||
+      ext === '.oga' ||
+      ext === '.flac' ||
+      ext === '.opus' ||
+      ext === '.wma' ||
+      ext === '.aiff' ||
+      ext === '.aif';
 
     if (!isVideo) return next();
 
@@ -452,6 +477,17 @@ async function createServer() {
       '.wmv': 'video/x-ms-wmv',
       '.mpeg': 'video/mpeg',
       '.mpg': 'video/mpeg',
+      '.mp3': 'audio/mpeg',
+      '.wav': 'audio/wav',
+      '.m4a': 'audio/mp4',
+      '.aac': 'audio/aac',
+      '.ogg': 'audio/ogg',
+      '.oga': 'audio/ogg',
+      '.flac': 'audio/flac',
+      '.opus': 'audio/ogg',
+      '.wma': 'audio/x-ms-wma',
+      '.aiff': 'audio/aiff',
+      '.aif': 'audio/aiff',
     };
 
     const contentType = mimeMap[ext] || 'video/mp4';
@@ -657,13 +693,16 @@ async function createServer() {
 
     const rawExt = path.extname(filename).toLowerCase();
     const isBlockedNonMedia =
-      rawExt && BLOCKED_NON_MEDIA_EXTENSIONS.has(rawExt) && !(mimeType && mimeType.toLowerCase().startsWith('video/'));
+      rawExt &&
+      BLOCKED_NON_MEDIA_EXTENSIONS.has(rawExt) &&
+      !(mimeType && (mimeType.toLowerCase().startsWith('video/') || mimeType.toLowerCase().startsWith('audio/')));
     if (isBlockedNonMedia) {
       return res.status(400).json({
-        error: `Unsupported non-video file "${rawExt}". Please upload a valid video file.`,
+        error: `Unsupported file format "${rawExt}". Please upload a valid video or audio file (.mp4, .mov, .mkv, .webm, .mp3, .wav, .m4a, .aac, .ogg).`,
       });
     }
-    const ext = rawExt || '.mp4';
+    const isAudio = isAudioFilenameOrMime(filename, mimeType);
+    const ext = rawExt || (isAudio ? '.mp3' : '.mp4');
 
     const settings = store.getSettings();
     const projectId = uuidv4();
@@ -673,25 +712,30 @@ async function createServer() {
 
     const computedChunks = totalChunks && totalChunks > 0 ? totalChunks : Math.ceil(fileSize / CHUNK_SIZE_BYTES);
     const now = new Date().toISOString();
+    const effectiveMode =
+      analysisConfig?.mode === 'captions_only' || (isAudio && !analysisConfig?.mode)
+        ? 'captions_only'
+        : 'auto_clips';
 
     const project: ProjectRecord = {
       id: projectId,
       uploadId,
       name: path.basename(filename, ext),
       originalFilename: filename,
-      mimeType: mimeType || 'video/mp4',
+      mimeType: mimeType || (isAudio ? 'audio/mpeg' : 'video/mp4'),
+      mediaType: isAudio ? 'audio' : 'video',
       status: 'uploading',
       uploadProgress: 0,
       uploadedChunks: [],
       totalChunks: computedChunks,
       fileSize,
       analysisConfig: {
-        mode: analysisConfig?.mode === 'captions_only' ? 'captions_only' : 'auto_clips',
+        mode: effectiveMode,
         targetClipDuration: analysisConfig?.targetClipDuration ?? settings.defaultClipDuration,
         clipCount: analysisConfig?.clipCount ?? settings.defaultClipCount,
         language: analysisConfig?.language ?? settings.defaultLanguage,
         aspectRatio:
-          analysisConfig?.mode === 'captions_only'
+          effectiveMode === 'captions_only'
             ? 'original'
             : (analysisConfig?.aspectRatio ?? settings.defaultAspectRatio),
         framingMode: analysisConfig?.framingMode ?? settings.defaultFramingMode,
@@ -941,21 +985,36 @@ async function createServer() {
         meta.duration = 30;
       }
 
+      const isAudio =
+        isAudioProject(project) ||
+        meta.codec === 'audio_only' ||
+        isAudioFilenameOrMime(project.originalFilename, project.mimeType);
+
+      if (isAudio) {
+        project.mediaType = 'audio';
+        meta.codec = 'audio_only';
+        meta.width = 1080;
+        meta.height = 1920;
+      }
+
       // Remove temporary chunk files only after assembly, size check & FFprobe succeed
       if (fs.existsSync(chunkDir)) {
         fs.rmSync(chunkDir, { recursive: true, force: true });
       }
 
-      // Extract thumbnail (non-fatal if a weird video stream fails thumbnail seek)
+      // Extract thumbnail for video files (non-fatal if a weird video stream fails thumbnail seek)
       const thumbPath = path.join(projectDir, 'thumb.jpg');
       let hasThumbnail = false;
-      try {
-        await extractThumbnail(targetPath, thumbPath, Math.min(2, meta.duration * 0.15));
-        hasThumbnail = fs.existsSync(thumbPath) && fs.statSync(thumbPath).size > 0;
-      } catch (thumbErr) {
-        console.warn('Thumbnail extraction skipped:', thumbErr);
+      if (!isAudio) {
+        try {
+          await extractThumbnail(targetPath, thumbPath, Math.min(2, meta.duration * 0.15));
+          hasThumbnail = fs.existsSync(thumbPath) && fs.statSync(thumbPath).size > 0;
+        } catch (thumbErr) {
+          console.warn('Thumbnail extraction skipped:', thumbErr);
+        }
       }
 
+      const directMediaUrl = `/media/projects/${project.id}/${targetFilename}`;
       project.sourcePath = targetPath;
       project.storageRef = `local://projects/${project.id}/${targetFilename}`;
       project.originalContainer = ext.replace('.', '').toUpperCase();
@@ -966,22 +1025,29 @@ async function createServer() {
       project.status = 'uploaded';
       project.errorMessage = undefined;
       project.failedStage = undefined;
-      store.upsertProject(project);
 
-      // Ensure ANY uploaded video format (MP4, MOV, MKV, WebM, AVI, FLV, WMV, 3GP, TS, MTS, MPEG, VOB, HEVC, ProRes, 10-bit, etc.)
-      // gets a universal browser-playable H.264 (yuv420p) + AAC MP4 preview (`preview_browser.mp4`).
-      try {
-        const previewResult = await ensureBrowserH264Preview(project, {
-          forceTranscode: false,
-          waitIfFast: true,
-        });
-        project.sourceUrl = previewResult.sourceUrl || `/media/projects/${project.id}/${targetFilename}`;
-        project.browserProxyStatus = previewResult.status;
-      } catch {
-        project.sourceUrl = `/media/projects/${project.id}/${targetFilename}`;
+      if (isAudio) {
+        project.audioUrl = directMediaUrl;
+        project.sourceUrl = directMediaUrl;
         project.browserProxyStatus = 'ready';
+        store.upsertProject(project);
+      } else {
+        store.upsertProject(project);
+        // Ensure ANY uploaded video format (MP4, MOV, MKV, WebM, AVI, FLV, WMV, 3GP, TS, MTS, MPEG, VOB, HEVC, ProRes, 10-bit, etc.)
+        // gets a universal browser-playable H.264 (yuv420p) + AAC MP4 preview (`preview_browser.mp4`).
+        try {
+          const previewResult = await ensureBrowserH264Preview(project, {
+            forceTranscode: false,
+            waitIfFast: true,
+          });
+          project.sourceUrl = previewResult.sourceUrl || directMediaUrl;
+          project.browserProxyStatus = previewResult.status;
+        } catch {
+          project.sourceUrl = directMediaUrl;
+          project.browserProxyStatus = 'ready';
+        }
+        store.upsertProject(project);
       }
-      store.upsertProject(project);
 
       // Seamless Upload-to-Processing Handoff when autoAnalyze is enabled
       if (autoAnalyze && !isPipelineRunning(project.id)) {
@@ -1834,6 +1900,88 @@ async function createServer() {
         stage: 'ass_download',
         httpStatus: 500,
         route: 'GET /api/projects/:id/clips/:clipId/subtitles.ass',
+        error: err,
+      });
+      res.status(500).json({ error: safeErr });
+    }
+  });
+
+  // Download plain or timestamped transcript (.txt)
+  app.get('/api/projects/:id/clips/:clipId/subtitles.txt', async (req, res) => {
+    let project = store.getProject(req.params.id);
+    let clip = project?.clips.find((c) => c.id === req.params.clipId);
+    if (!project || !clip) return res.status(404).json({ error: 'Clip not found.' });
+
+    try {
+      if (getClipSegments(project, clip).length === 0) {
+        try {
+          const analyzed = await analyzeClipAudioAndGenerateCaptions(project.id, clip.id);
+          project = analyzed.project;
+          clip = analyzed.clip;
+        } catch (autoErr) {
+          console.warn('[TXTDownload] Auto audio analysis fallback warning:', autoErr);
+        }
+      }
+      if (getClipSegments(project, clip).length === 0) {
+        return res.status(400).json({
+          error: 'No captions generated for this clip yet. Click "Analyze Clip Audio & Generate Captions" first.',
+        });
+      }
+      const includeTimestamps = req.query.timestamps !== 'false' && req.query.timestamps !== '0';
+      const txt = generateTxtTranscript(project, clip, includeTimestamps);
+      const safeName = clip.title.replace(/[^a-zA-Z0-9-_]/g, '_').replace(/_+/g, '_').slice(0, 60) || 'transcript';
+      const suffix = includeTimestamps ? '_timestamps' : '_plain';
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}${suffix}.txt"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(txt);
+    } catch (err) {
+      const safeErr = logBackendError({
+        projectId: project.id,
+        stage: 'txt_download',
+        httpStatus: 500,
+        route: 'GET /api/projects/:id/clips/:clipId/subtitles.txt',
+        error: err,
+      });
+      res.status(500).json({ error: safeErr });
+    }
+  });
+
+  // Download structured timestamp caption data (.json)
+  app.get('/api/projects/:id/clips/:clipId/subtitles.json', async (req, res) => {
+    let project = store.getProject(req.params.id);
+    let clip = project?.clips.find((c) => c.id === req.params.clipId);
+    if (!project || !clip) return res.status(404).json({ error: 'Clip not found.' });
+
+    try {
+      if (getClipSegments(project, clip).length === 0) {
+        try {
+          const analyzed = await analyzeClipAudioAndGenerateCaptions(project.id, clip.id);
+          project = analyzed.project;
+          clip = analyzed.clip;
+        } catch (autoErr) {
+          console.warn('[JSONDownload] Auto audio analysis fallback warning:', autoErr);
+        }
+      }
+      if (getClipSegments(project, clip).length === 0) {
+        return res.status(400).json({
+          error: 'No captions generated for this clip yet. Click "Analyze Clip Audio & Generate Captions" first.',
+        });
+      }
+      const jsonText = generateJsonTranscript(project, clip);
+      const safeName = clip.title.replace(/[^a-zA-Z0-9-_]/g, '_').replace(/_+/g, '_').slice(0, 60) || 'captions';
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}.json"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(jsonText);
+    } catch (err) {
+      const safeErr = logBackendError({
+        projectId: project.id,
+        stage: 'json_download',
+        httpStatus: 500,
+        route: 'GET /api/projects/:id/clips/:clipId/subtitles.json',
         error: err,
       });
       res.status(500).json({ error: safeErr });
