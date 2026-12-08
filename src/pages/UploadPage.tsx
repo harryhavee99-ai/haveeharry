@@ -250,7 +250,7 @@ export function UploadPage({
           customSegments: nextSegments,
         });
       } catch (err) {
-        console.error('[Caption Save Error]', err);
+        console.warn('[Caption Save Warning]', err);
       } finally {
         setSavingCaptions(false);
       }

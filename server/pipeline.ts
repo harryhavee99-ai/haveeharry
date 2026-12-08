@@ -34,6 +34,7 @@ import {
   computeWeightedHookScore,
   discoverHookCandidatesWithGemini,
   generateSampleSpokenAudio,
+  isGeminiAuthenticationError,
   parseTimestampedTranscriptLines,
   selectHighlightsWithGemini,
   smartFormatCaptionText,
@@ -1141,7 +1142,7 @@ export async function analyzeClipAudioAndGenerateCaptions(
       useDirectSourceFile = true;
     }
   } catch (extractErr) {
-    console.error('[ClipAudioAnalyze] FFmpeg audio extraction failed, falling back to direct media file payload:', extractErr);
+    console.warn('[ClipAudioAnalyze] FFmpeg audio extraction failed, falling back to direct media file payload:', extractErr);
     useDirectSourceFile = true;
   }
 
@@ -1923,8 +1924,8 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
             ];
             await runFFmpegSpawn(args);
           } catch (extractErr) {
-            console.error(
-              `[Pipeline] FFmpeg audio chunk ${i + 1}/${audioPlan.length} extraction error:`,
+            console.warn(
+              `[Pipeline] FFmpeg audio chunk ${i + 1}/${audioPlan.length} extraction warning:`,
               extractErr
             );
             if (audioPlan.length > 1) {
@@ -2114,6 +2115,14 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
           project.completedTranscriptChunks = i + 1;
           store.upsertProject(project);
         } catch (chunkErr) {
+          if (isGeminiAuthenticationError(chunkErr)) {
+            lastTranscriptionError = chunkErr;
+            console.warn(
+              `[Pipeline Transcription Auth Warning] Chunk ${i + 1}/${audioPlan.length} failed due to invalid API key:`,
+              chunkErr instanceof Error ? chunkErr.message : chunkErr
+            );
+            break;
+          }
           if (fallbackPath) {
             try {
               const fallbackRes = await transcribeAudioChunk({
@@ -2138,16 +2147,16 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
               continue;
             } catch (fallbackErr) {
               lastTranscriptionError = fallbackErr;
-              console.error(
-                `[Pipeline Transcription Error] Fallback chunk ${i + 1}/${audioPlan.length} failed:`,
+              console.warn(
+                `[Pipeline Transcription Warning] Fallback chunk ${i + 1}/${audioPlan.length} failed:`,
                 fallbackErr instanceof Error ? fallbackErr.message : fallbackErr
               );
             }
           } else {
             lastTranscriptionError = chunkErr;
           }
-          console.error(
-            `[Pipeline Transcription Error] Chunk ${i + 1}/${audioPlan.length} failed:`,
+          console.warn(
+            `[Pipeline Transcription Warning] Chunk ${i + 1}/${audioPlan.length} failed:`,
             chunkErr instanceof Error ? chunkErr.message : chunkErr
           );
         }
@@ -2283,7 +2292,7 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
             detail: `Captioned MP4 ready in original ${meta.width}×${meta.height} quality (downloadable in Caption Studio & Export Center)`,
           });
         } catch (renderErr) {
-          console.error('[Pipeline] Captions-only MP4 render error:', renderErr);
+          console.warn('[Pipeline] Captions-only MP4 render warning:', renderErr);
           updateStage(project, 'clip_rendering', {
             status: 'completed',
             progress: 100,

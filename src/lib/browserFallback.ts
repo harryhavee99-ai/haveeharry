@@ -253,8 +253,8 @@ async function generateTranscriptWithBrowserGemini(
   const apiKey = getStaticGeminiApiKey();
   if (!apiKey) {
     const msg =
-      'Gemini API key is missing. Please configure GEMINI_API_KEY (server) or VITE_GEMINI_API_KEY (static deployment) in your environment variables.';
-    console.error('[Gemini Transcription Error]', msg);
+      'Gemini API key is missing. Please check or select a valid GEMINI_API_KEY in the Settings > Secrets panel (or VITE_GEMINI_API_KEY for static deployments).';
+    console.warn('[Gemini Transcription Warning]', msg);
     throw new Error(msg);
   }
 
@@ -358,10 +358,24 @@ async function generateTranscriptWithBrowserGemini(
         }
       } catch (err) {
         lastErr = err;
-        console.error(
-          `[Gemini Transcription API Error] model=${model} mimeType=${resolvedMimeType}:`,
-          err instanceof Error ? err.message : err
+        const errText = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[Gemini Transcription API Warning] model=${model} mimeType=${resolvedMimeType}:`,
+          errText
         );
+        if (
+          errText.includes('401') ||
+          errText.includes('403') ||
+          errText.includes('UNAUTHENTICATED') ||
+          errText.includes('PERMISSION_DENIED') ||
+          errText.includes('API_KEY_INVALID') ||
+          errText.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') ||
+          errText.includes('API key not valid')
+        ) {
+          throw new Error(
+            'Gemini API authentication failed (401/403): API key not valid. Please check or select a valid GEMINI_API_KEY in the Settings > Secrets panel.'
+          );
+        }
       }
     }
 
@@ -383,7 +397,7 @@ async function generateTranscriptWithBrowserGemini(
         throw new Error('Expected a JSON array of caption objects from Gemini API.');
       }
     } catch (parseErr) {
-      console.error('[Gemini JSON Parse Error] Raw response:', responseText.slice(0, 600), parseErr);
+      console.warn('[Gemini JSON Parse Warning] Raw response:', responseText.slice(0, 600), parseErr);
       throw new Error(
         `Failed to parse Gemini caption JSON response: ${parseErr instanceof Error ? parseErr.message : 'Invalid JSON'}`
       );
@@ -972,7 +986,7 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
         project.status = 'ready';
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to transcribe uploaded file with Gemini API.';
-        console.error('[Browser Transcription Failed]', msg);
+        console.warn('[Browser Transcription Warning]', msg);
         project.status = 'failed';
         project.failedStage = 'transcription';
         project.errorMessage = msg;
@@ -1052,7 +1066,7 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
         return { started: true, project } as unknown as T;
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to transcribe uploaded file with Gemini API.';
-        console.error('[Browser Analyze Failed]', msg);
+        console.warn('[Browser Analyze Warning]', msg);
         project.status = 'failed';
         project.failedStage = 'transcription';
         project.errorMessage = msg;

@@ -48,8 +48,16 @@ export function sanitizeErrorMessage(err: unknown, fallback = 'An unexpected ser
     .replace(/\/app\/applet\/[^\s"']+/g, '[server-path]');
 
   // Map common Gemini / FFmpeg errors into actionable safe messages
-  if (clean.includes('API_KEY_INVALID') || clean.includes('PERMISSION_DENIED') || clean.includes('403')) {
-    return 'Gemini API authentication failed (403). Please verify your GEMINI_API_KEY in Settings > Secrets.';
+  if (
+    clean.includes('API_KEY_INVALID') ||
+    clean.includes('PERMISSION_DENIED') ||
+    clean.includes('UNAUTHENTICATED') ||
+    clean.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') ||
+    clean.includes('API key not valid') ||
+    clean.includes('401') ||
+    clean.includes('403')
+  ) {
+    return 'Gemini API authentication failed (401/403): API key not valid. Please check or select a valid GEMINI_API_KEY in the Settings > Secrets panel.';
   }
   if (clean.includes('RESOURCE_EXHAUSTED') || clean.includes('429')) {
     return 'AI rate limit reached (429). Please wait a moment and click Retry Processing to resume from the last checkpoint.';
@@ -62,7 +70,7 @@ export function sanitizeErrorMessage(err: unknown, fallback = 'An unexpected ser
 }
 
 /**
- * Records full diagnostic error details server-side (stderr + persistent JSONL log file)
+ * Records full diagnostic error details server-side (persistent JSONL log file + console warning)
  * without leaking stack traces or credentials to the client.
  */
 export function logBackendError(ctx: BackendErrorLogContext): string {
@@ -74,6 +82,7 @@ export function logBackendError(ctx: BackendErrorLogContext): string {
         ? ctx.error
         : JSON.stringify(ctx.error);
   const stack = ctx.error instanceof Error ? ctx.error.stack : undefined;
+  const sanitized = sanitizeErrorMessage(ctx.error);
 
   const entry = {
     timestamp,
@@ -87,12 +96,9 @@ export function logBackendError(ctx: BackendErrorLogContext): string {
     stack: stack ?? null,
   };
 
-  console.error(
-    `[ClipGenius Error] ${timestamp} | route=${entry.route ?? '-'} | stage=${entry.stage ?? '-'} | status=${entry.httpStatus} | project=${entry.projectId ?? '-'} | upload=${entry.uploadId ?? '-'} | job=${entry.jobId ?? '-'} | msg=${actualMessage}`
+  console.warn(
+    `[ClipGenius Warning] ${timestamp} | route=${entry.route ?? '-'} | stage=${entry.stage ?? '-'} | status=${entry.httpStatus} | project=${entry.projectId ?? '-'} | upload=${entry.uploadId ?? '-'} | job=${entry.jobId ?? '-'} | msg=${sanitized}`
   );
-  if (stack) {
-    console.error(stack);
-  }
 
   try {
     fs.mkdirSync(LOGS_DIR, { recursive: true });
@@ -101,5 +107,5 @@ export function logBackendError(ctx: BackendErrorLogContext): string {
     // Never throw inside error logger
   }
 
-  return sanitizeErrorMessage(ctx.error);
+  return sanitized;
 }

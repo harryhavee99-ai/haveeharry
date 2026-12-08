@@ -48,17 +48,32 @@ function getResolvedGeminiApiKey(): string | undefined {
   return undefined;
 }
 
-function getClient(apiVersion: 'v1beta' | 'v1' = 'v1beta'): GoogleGenAI {
+export function isGeminiAuthenticationError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes('API_KEY_INVALID') ||
+    msg.includes('PERMISSION_DENIED') ||
+    msg.includes('UNAUTHENTICATED') ||
+    msg.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') ||
+    msg.includes('API key not valid') ||
+    msg.includes('"code":401') ||
+    msg.includes('"code":403') ||
+    msg.includes('401') ||
+    msg.includes('403')
+  );
+}
+
+function getClient(apiVersion?: 'v1beta' | 'v1'): GoogleGenAI {
   const apiKey = getResolvedGeminiApiKey();
   if (!apiKey) {
     const errMsg =
-      'GEMINI_API_KEY is missing. Please configure GEMINI_API_KEY (or VITE_GEMINI_API_KEY) in your Environment Variables to enable AI audio & video transcription.';
-    console.error('[Gemini API Error]', errMsg);
+      'GEMINI_API_KEY is missing. Please check or select a valid GEMINI_API_KEY in the Settings > Secrets panel (or Environment Variables) to enable AI audio & video transcription.';
+    console.warn('[Gemini API Warning]', errMsg);
     throw new Error(errMsg);
   }
   return new GoogleGenAI({
     apiKey,
-    apiVersion,
+    ...(apiVersion ? { apiVersion } : {}),
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
@@ -93,12 +108,12 @@ function parseJsonSafely<T>(rawText: string | undefined, fallback: T): T {
         try {
           return JSON.parse(cleaned.slice(start, end + 1)) as T;
         } catch (nestedErr) {
-          console.error('[Gemini JSON Parse Error] Failed to parse extracted JSON:', nestedErr, 'Raw response:', cleaned.slice(0, 500));
+          console.warn('[Gemini JSON Parse Warning] Failed to parse extracted JSON:', nestedErr, 'Raw response:', cleaned.slice(0, 500));
           throw new Error(`Malformed JSON returned by Gemini API: ${nestedErr instanceof Error ? nestedErr.message : String(nestedErr)}`);
         }
       }
     }
-    console.error('[Gemini JSON Parse Error] Failed to parse Gemini response as JSON:', parseErr, 'Raw response:', cleaned.slice(0, 500));
+    console.warn('[Gemini JSON Parse Warning] Failed to parse Gemini response as JSON:', parseErr, 'Raw response:', cleaned.slice(0, 500));
     throw new Error('Malformed JSON returned by Gemini API.');
   }
 }
@@ -696,17 +711,17 @@ export async function transcribeAudioChunk(params: {
   chunkDurationSeconds: number;
   language: string;
 }): Promise<ChunkTranscriptionResult> {
-  const ai = getClient('v1beta');
+  const ai = getClient();
   if (!fs.existsSync(params.audioPath)) {
     const errMsg = `Audio/video file not found at path: ${params.audioPath}`;
-    console.error('[Gemini Transcription Error]', errMsg);
+    console.warn('[Gemini Transcription Warning]', errMsg);
     throw new Error(errMsg);
   }
 
   const stat = fs.statSync(params.audioPath);
   if (stat.size <= 0) {
     const errMsg = `Audio/video file is empty (0 bytes): ${params.audioPath}`;
-    console.error('[Gemini Transcription Error]', errMsg);
+    console.warn('[Gemini Transcription Warning]', errMsg);
     throw new Error(errMsg);
   }
 
@@ -865,9 +880,15 @@ export async function transcribeAudioChunk(params: {
         break;
       } catch (err) {
         lastModelErr = err;
+        if (isGeminiAuthenticationError(err)) {
+          const authMsg =
+            'Gemini API authentication failed (401/403): API key not valid. Please check or select a valid GEMINI_API_KEY in the Settings > Secrets panel.';
+          console.warn(`[Gemini Transcription Auth Warning] ${authMsg}`);
+          throw new Error(authMsg);
+        }
         recordModelCooldown(modelName, err);
-        console.error(
-          `[Gemini Transcription Error] Model ${modelName} failed on chunk ${params.chunkIndex} (mimeType: ${resolvedMimeType}):`,
+        console.warn(
+          `[Gemini Transcription Warning] Model ${modelName} failed on chunk ${params.chunkIndex} (mimeType: ${resolvedMimeType}):`,
           err instanceof Error ? err.message : err
         );
         if (hasNextFallback) {
@@ -883,7 +904,7 @@ export async function transcribeAudioChunk(params: {
         lastModelErr instanceof Error
           ? lastModelErr.message
           : 'Gemini API failed to transcribe audio/video track.';
-      console.error('[Gemini Transcription Fatal Error]', errMsg, lastModelErr);
+      console.warn('[Gemini Transcription Warning]', errMsg);
       throw new Error(errMsg);
     }
 
@@ -926,7 +947,7 @@ export async function transcribeAudioChunk(params: {
       try {
         await ai.files.delete({ name: uploadedFileName });
       } catch (cleanupErr) {
-        console.error('[Gemini Files Cleanup Warning] Could not delete temporary uploaded file:', cleanupErr);
+        console.warn('[Gemini Files Cleanup Warning] Could not delete temporary uploaded file:', cleanupErr);
       }
     }
   }

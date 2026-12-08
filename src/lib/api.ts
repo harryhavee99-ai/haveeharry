@@ -164,7 +164,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
         await new Promise((r) => setTimeout(r, 1200 * attempt));
         continue;
       }
-      console.error(`[API Request Failed] ${method} ${url} -> HTTP ${res.status}:`, apiErr.message);
+      console.warn(`[API Request Warning] ${method} ${url} -> HTTP ${res.status}:`, apiErr.message);
       throw apiErr;
     }
 
