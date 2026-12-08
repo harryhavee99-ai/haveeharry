@@ -339,7 +339,11 @@ export async function transcribeMediaBlobWithBrowserGemini(params: {
       };
     }
 
-    const candidateModels = ['gemini-2.5-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
+    const candidateModels = [
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+      'gemini-4-hydrogen',
+    ].map((m) => m.replace(/^models\//i, ''));
     let responseText = '';
     let lastErr: unknown = null;
 

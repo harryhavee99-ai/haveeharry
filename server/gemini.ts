@@ -186,8 +186,9 @@ function recordModelCooldown(modelName: string, err: unknown): void {
 function getOrderedCandidateModels<T extends string>(
   preferredModels: readonly T[]
 ): T[] {
-  const available = preferredModels.filter((m) => isModelAvailable(m));
-  const cooling = preferredModels.filter((m) => !isModelAvailable(m));
+  const normalized = preferredModels.map((m) => m.replace(/^models\//i, '') as T);
+  const available = normalized.filter((m) => isModelAvailable(m));
+  const cooling = normalized.filter((m) => !isModelAvailable(m));
   return [...available, ...cooling];
 }
 
@@ -700,7 +701,7 @@ export interface StructuredCaptionItem {
  * - Resolves exact MIME type (.mp3 -> 'audio/mp3', .m4a -> 'audio/mp4', .wav -> 'audio/wav', .mp4 -> 'video/mp4', etc.)
  * - Files < 15MB: converted directly to Base64 and passed via inlineData: { data, mimeType }
  * - Files >= 15MB: uploaded via ai.files.upload and polled until file.state === 'ACTIVE' before generateContent
- * - Uses gemini-2.5-flash (with automatic fallback to gemini-3.1-flash-lite and gemini-4-hydrogen if 404/rate-limited)
+ * - Uses gemini-3.5-flash-lite (with automatic fallback to gemini-3.1-flash-lite and gemini-4-hydrogen if 404/rate-limited)
  *   with responseMimeType: 'application/json' and strict responseSchema [{ startTime: number, endTime: number, text: string }]
  */
 export async function transcribeAudioChunk(params: {
@@ -818,7 +819,7 @@ export async function transcribeAudioChunk(params: {
     };
 
     const candidateModels = getOrderedCandidateModels([
-      'gemini-2.5-flash',
+      'gemini-3.5-flash-lite',
       'gemini-3.1-flash-lite',
       'gemini-4-hydrogen',
     ] as const);
@@ -986,7 +987,11 @@ export async function analyzeKeyframesForFraming(
       'For each numbered video frame above, estimate the primary active speaker or subject focal point normalized coordinates: speakerX (0.0 left edge to 1.0 right edge, default 0.5 if centered or no face), speakerY (0.0 top edge to 1.0 bottom edge, default 0.42), and a concise 5-10 word visual description.',
   });
 
-  const candidateModels = getOrderedCandidateModels(['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+  const candidateModels = getOrderedCandidateModels([
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+    'gemini-4-hydrogen',
+  ]);
   for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
     const modelName = candidateModels[mIdx];
     const hasNextFallback = mIdx < candidateModels.length - 1;
@@ -1424,7 +1429,11 @@ export async function discoverHookCandidatesWithGemini(params: {
 
     let parsed: DiscoveredHookCandidate[] | null = null;
     let lastDiscErr: unknown = null;
-    const candidateModels = getOrderedCandidateModels(['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+    const candidateModels = getOrderedCandidateModels([
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+      'gemini-4-hydrogen',
+    ]);
 
     for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
       const modelName = candidateModels[mIdx];
@@ -1630,7 +1639,11 @@ export async function verifyHookCandidatesWithGemini(params: {
     };
 
     let verifiedBatch: VerifiedHookCandidateResult[] | null = null;
-    const candidateModels = getOrderedCandidateModels(['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+    const candidateModels = getOrderedCandidateModels([
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+      'gemini-4-hydrogen',
+    ]);
 
     for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
       const modelName = candidateModels[mIdx];
@@ -1844,7 +1857,11 @@ export async function selectHighlightsWithGemini(params: {
 
     let parsed: SelectedHighlight[] | null = null;
     let lastHlErr: unknown = null;
-    const candidateModels = getOrderedCandidateModels(['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+    const candidateModels = getOrderedCandidateModels([
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+      'gemini-4-hydrogen',
+    ]);
 
     for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
       const modelName = candidateModels[mIdx];

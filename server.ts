@@ -554,34 +554,40 @@ async function createServer() {
   app.use('/media/music', express.static(MUSIC_DIR));
 
   // Automatically prepare any projects that stalled on server-side 401/403 transcription auth so the browser Gemini bridge can sync them immediately
-  for (const existingProj of store.getProjects()) {
-    if (
-      existingProj.status === 'failed' &&
-      existingProj.failedStage === 'transcription' &&
-      existingProj.sourcePath &&
-      fs.existsSync(existingProj.sourcePath)
-    ) {
-      const existingFull = existingProj.clips.find((c) => c.isFullVideoCaption);
-      const fullClip = buildFullVideoCaptionClip(
-        existingProj,
-        existingProj.analysisConfig?.captionPresetId,
-        existingFull?.id
-      );
-      if (existingFull) {
-        existingProj.clips = existingProj.clips.map((c) => (c.id === existingFull.id ? fullClip : c));
-      } else {
-        existingProj.clips = [fullClip, ...existingProj.clips];
+  setImmediate(() => {
+    try {
+      for (const existingProj of store.getProjects()) {
+        if (
+          existingProj.status === 'failed' &&
+          existingProj.failedStage === 'transcription' &&
+          existingProj.sourcePath &&
+          fs.existsSync(existingProj.sourcePath)
+        ) {
+          const existingFull = existingProj.clips.find((c) => c.isFullVideoCaption);
+          const fullClip = buildFullVideoCaptionClip(
+            existingProj,
+            existingProj.analysisConfig?.captionPresetId,
+            existingFull?.id
+          );
+          if (existingFull) {
+            existingProj.clips = existingProj.clips.map((c) => (c.id === existingFull.id ? fullClip : c));
+          } else {
+            existingProj.clips = [fullClip, ...existingProj.clips];
+          }
+          for (const st of existingProj.pipelineStages) {
+            st.status = 'completed';
+            st.progress = 100;
+          }
+          existingProj.status = 'ready';
+          existingProj.errorMessage = undefined;
+          existingProj.failedStage = undefined;
+          store.upsertProject(existingProj);
+        }
       }
-      for (const st of existingProj.pipelineStages) {
-        st.status = 'completed';
-        st.progress = 100;
-      }
-      existingProj.status = 'ready';
-      existingProj.errorMessage = undefined;
-      existingProj.failedStage = undefined;
-      store.upsertProject(existingProj);
+    } catch {
+      // Ignore startup project recovery errors
     }
-  }
+  });
 
   // Lightweight JSON health endpoint used by uploader to confirm server readiness
   app.get('/api/health', (_req, res) => {
