@@ -21,6 +21,7 @@ import {
   formatVttFromSegments,
 } from '../lib/browserFallback.ts';
 import { formatDurationHuman, formatTimecode, formatTimestamp, isRtlText } from '../lib/format.ts';
+import { AiModelSelector } from '../components/AiModelSelector.tsx';
 
 interface AnalysisPageProps {
   project: ProjectRecord | null;
@@ -170,7 +171,8 @@ export function AnalysisPage({ project, onResumeOrStart, onNavigate }: AnalysisP
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <AiModelSelector compact />
           {(project.status === 'failed' || project.status === 'uploaded') && (
             <button
               onClick={() => void handleAction(false)}
@@ -221,24 +223,27 @@ export function AnalysisPage({ project, onResumeOrStart, onNavigate }: AnalysisP
       </div>
 
       {project.errorMessage && (
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-red-500/10 border border-red-500/30 text-sm text-red-200">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 p-4 rounded-xl bg-red-500/10 border border-red-500/30 text-sm text-red-200">
           <div className="flex items-start gap-3">
             <AlertCircle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
             <div>
               <div className="font-semibold text-red-100">
                 Processing failed{project.failedStage ? ` at stage: ${project.failedStage}` : ''}
               </div>
-              <p className="mt-0.5 text-red-200/85">{project.errorMessage}</p>
+              <p className="mt-0.5 text-red-200/90">{project.errorMessage}</p>
             </div>
           </div>
-          <button
-            onClick={() => void handleAction(false)}
-            disabled={triggering}
-            className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-red-500/20 hover:bg-red-500/30 border border-red-400/35 text-xs font-semibold text-white whitespace-nowrap shrink-0"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${triggering ? 'animate-spin' : ''}`} />
-            Retry From Failed Stage
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <AiModelSelector compact />
+            <button
+              onClick={() => void handleAction(false)}
+              disabled={triggering}
+              className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-red-500/20 hover:bg-red-500/30 border border-red-400/35 text-xs font-semibold text-white whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${triggering ? 'animate-spin' : ''}`} />
+              Retry From Failed Stage
+            </button>
+          </div>
         </div>
       )}
 

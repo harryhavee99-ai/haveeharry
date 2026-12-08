@@ -23,7 +23,12 @@ import {
   storeBrowserUploadChunk,
   transcribeMediaBlobWithBrowserGemini,
 } from './browserFallback.ts';
-import { isAudioFilenameOrMime, resolveMediaMimeType } from '../../shared/presets.ts';
+import {
+  getPersistedAiModel,
+  isAudioFilenameOrMime,
+  normalizeGeminiModelId,
+  resolveMediaMimeType,
+} from '../../shared/presets.ts';
 
 class ApiResponseError extends Error {
   status: number;
@@ -226,7 +231,7 @@ const attemptedBrowserTranscriptProjects = new Set<string>();
 
 async function syncProjectTranscriptViaBrowserBridge(
   project: ProjectRecord,
-  options?: { clipId?: string; language?: string; force?: boolean }
+  options?: { clipId?: string; language?: string; aiModel?: string; force?: boolean }
 ): Promise<{
   project: ProjectRecord;
   clip: ClipRecord;
@@ -243,7 +248,11 @@ async function syncProjectTranscriptViaBrowserBridge(
   if (project.metadata?.audioCodec === 'none') {
     return null;
   }
-  if (!options?.force && attemptedBrowserTranscriptProjects.has(project.id)) {
+  const activeModel = normalizeGeminiModelId(
+    options?.aiModel || project.analysisConfig?.aiModel || getPersistedAiModel()
+  );
+  const attemptKey = `${project.id}:${activeModel}`;
+  if (!options?.force && attemptedBrowserTranscriptProjects.has(attemptKey)) {
     return null;
   }
   const existing = inFlightBrowserTranscriptSyncs.get(project.id);
@@ -252,7 +261,7 @@ async function syncProjectTranscriptViaBrowserBridge(
   }
 
   const task = (async () => {
-    attemptedBrowserTranscriptProjects.add(project.id);
+    attemptedBrowserTranscriptProjects.add(attemptKey);
     try {
       let mediaBlob: Blob | undefined;
       let mimeType = 'audio/mp3';
@@ -297,6 +306,7 @@ async function syncProjectTranscriptViaBrowserBridge(
         mimeType,
         duration,
         language,
+        aiModel: activeModel,
       });
 
       if (parsedItems.length === 0) {
@@ -316,10 +326,46 @@ async function syncProjectTranscriptViaBrowserBridge(
           clipId: options?.clipId,
           segments: parsedItems,
           detectedLanguage: language,
+          aiModel: activeModel,
         }),
       });
       return synced;
-    } catch {
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (
+        errMsg.includes('NOT_FOUND') ||
+        errMsg.includes('404') ||
+        errMsg.startsWith('AI Model "')
+      ) {
+        try {
+          const failedSync = await requestJson<{
+            project: ProjectRecord;
+            clip: ClipRecord;
+            alignedSegments: number;
+            wordCount: number;
+            mode: 'ai_transcribed_and_waveform_synced';
+          }>(`/api/projects/${project.id}/sync-browser-transcript`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              clipId: options?.clipId,
+              aiModel: activeModel,
+              errorMessage: errMsg,
+            }),
+          });
+          if (options?.force) {
+            throw new Error(errMsg);
+          }
+          return failedSync;
+        } catch (nestedErr) {
+          if (options?.force) {
+            throw nestedErr instanceof Error ? nestedErr : new Error(errMsg);
+          }
+        }
+      }
+      if (options?.force && err instanceof Error) {
+        throw err;
+      }
       return null;
     } finally {
       inFlightBrowserTranscriptSyncs.delete(project.id);
@@ -350,12 +396,13 @@ export const api = {
 
   getProjects: async () => {
     const projects = await requestJson<ProjectRecord[]>('/api/projects');
+    const currentModel = getPersistedAiModel();
     const pendingProj = projects.find(
       (p) =>
         p.status === 'ready' &&
         (!p.transcript || p.transcript.length === 0) &&
         p.metadata?.audioCodec !== 'none' &&
-        !attemptedBrowserTranscriptProjects.has(p.id)
+        !attemptedBrowserTranscriptProjects.has(`${p.id}:${normalizeGeminiModelId(p.analysisConfig?.aiModel || currentModel)}`)
     );
     if (pendingProj) {
       const synced = await syncProjectTranscriptViaBrowserBridge(pendingProj);
@@ -390,19 +437,33 @@ export const api = {
     requestJson<ProjectRecord>('/api/projects/sample', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ analysisConfig }),
+      body: JSON.stringify({
+        analysisConfig: {
+          ...analysisConfig,
+          aiModel: normalizeGeminiModelId(analysisConfig?.aiModel || getPersistedAiModel()),
+        },
+      }),
     }),
 
   startAnalysis: (
     projectId: string,
     analysisConfig?: Partial<AnalysisConfig>,
     restartHighlightsOnly = false
-  ) =>
-    requestJson<{ started: boolean; project: ProjectRecord }>(`/api/projects/${projectId}/analyze`, {
+  ) => {
+    const selectedModel = normalizeGeminiModelId(analysisConfig?.aiModel || getPersistedAiModel());
+    attemptedBrowserTranscriptProjects.delete(`${projectId}:${selectedModel}`);
+    return requestJson<{ started: boolean; project: ProjectRecord }>(`/api/projects/${projectId}/analyze`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ analysisConfig, restartHighlightsOnly }),
-    }),
+      body: JSON.stringify({
+        analysisConfig: {
+          ...analysisConfig,
+          aiModel: selectedModel,
+        },
+        restartHighlightsOnly,
+      }),
+    });
+  },
 
   updateClip: (projectId: string, clipId: string, patch: Partial<ClipRecord>) =>
     requestJson<ClipRecord>(`/api/projects/${projectId}/clips/${clipId}`, {
@@ -424,7 +485,7 @@ export const api = {
 
   createFullVideoCaptions: (
     projectId: string,
-    payload?: { captionPresetId?: string; autoRender?: boolean; language?: string }
+    payload?: { captionPresetId?: string; autoRender?: boolean; language?: string; aiModel?: string }
   ) =>
     requestJson<{
       startedPipeline: boolean;
@@ -434,7 +495,10 @@ export const api = {
     }>(`/api/projects/${projectId}/captions-full-video`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload ?? {}),
+      body: JSON.stringify({
+        ...(payload ?? {}),
+        aiModel: normalizeGeminiModelId(payload?.aiModel || getPersistedAiModel()),
+      }),
     }),
 
   resyncAudioCaptions: (
@@ -461,7 +525,13 @@ export const api = {
       speechIslands: Array<{ start: number; end: number }>;
     }>(`/api/projects/${projectId}/clips/${clipId}/waveform?bars=${bars}`),
 
-  analyzeClipAudioCaptions: async (projectId: string, clipId: string, language?: string) => {
+  analyzeClipAudioCaptions: async (
+    projectId: string,
+    clipId: string,
+    language?: string,
+    aiModel?: string
+  ) => {
+    const selectedModel = normalizeGeminiModelId(aiModel || getPersistedAiModel());
     const res = await requestJson<{
       project: ProjectRecord;
       clip: ClipRecord;
@@ -471,12 +541,13 @@ export const api = {
     }>(`/api/projects/${projectId}/clips/${clipId}/analyze-audio-captions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ language }),
+      body: JSON.stringify({ language, aiModel: selectedModel }),
     });
     if (res.alignedSegments === 0) {
       const synced = await syncProjectTranscriptViaBrowserBridge(res.project, {
         clipId,
         language,
+        aiModel: selectedModel,
         force: true,
       });
       if (synced) {
@@ -1264,6 +1335,10 @@ export function createResumableUploader(params: {
 
   const initSession = async (): Promise<void> => {
     const resolvedMime = resolveMediaMimeType(file.name, file.type);
+    const effectiveAnalysisConfig = {
+      ...analysisConfig,
+      aiModel: normalizeGeminiModelId(analysisConfig?.aiModel || getPersistedAiModel()),
+    };
     const initRes = await retryJsonCall('Initializing high-speed upload', () =>
       requestJson<{ uploadId?: string; projectId: string; chunkSize: number }>('/api/uploads/init', {
         method: 'POST',
@@ -1273,7 +1348,7 @@ export function createResumableUploader(params: {
           fileSize: file.size,
           mimeType: resolvedMime,
           totalChunks,
-          analysisConfig,
+          analysisConfig: effectiveAnalysisConfig,
         }),
       })
     );

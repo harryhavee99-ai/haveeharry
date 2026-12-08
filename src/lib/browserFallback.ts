@@ -13,13 +13,16 @@ import type {
 import { GoogleGenAI, Type } from '@google/genai';
 import {
   DEFAULT_APP_SETTINGS,
+  DEFAULT_GEMINI_MODEL,
   createDefaultAudioMix,
   createDefaultFraming,
   createDefaultMotionGraphics,
   createNeutralColorGrading,
   getCaptionPreset,
+  getPersistedAiModel,
   isAudioFilenameOrMime,
   isAudioProject,
+  normalizeGeminiModelId,
   resolveMediaMimeType,
 } from '../../shared/presets.ts';
 
@@ -267,6 +270,7 @@ export async function transcribeMediaBlobWithBrowserGemini(params: {
   mimeType?: string;
   duration: number;
   language?: string;
+  aiModel?: string;
 }): Promise<Array<{ startTime: number; endTime: number; text: string }>> {
   const apiKey = getBrowserGeminiApiKey();
   if (!apiKey) {
@@ -279,6 +283,9 @@ export async function transcribeMediaBlobWithBrowserGemini(params: {
   const resolvedMimeType = resolveMediaMimeType(
     params.filename,
     params.mimeType || params.blob.type || 'audio/mp3'
+  );
+  const requestedModel = normalizeGeminiModelId(
+    params.aiModel || getPersistedAiModel() || DEFAULT_GEMINI_MODEL
   );
   const ai = new GoogleGenAI({ apiKey });
 
@@ -339,11 +346,15 @@ export async function transcribeMediaBlobWithBrowserGemini(params: {
       };
     }
 
-    const candidateModels = [
+    const baseCandidates = [
       'gemini-3.5-flash-lite',
       'gemini-3.1-flash-lite',
       'gemini-4-hydrogen',
-    ].map((m) => m.replace(/^models\//i, ''));
+    ].map((m) => normalizeGeminiModelId(m));
+    const candidateModels = [
+      requestedModel,
+      ...baseCandidates.filter((m) => m !== requestedModel),
+    ];
     let responseText = '';
     let lastErr: unknown = null;
 
@@ -381,6 +392,7 @@ export async function transcribeMediaBlobWithBrowserGemini(params: {
       } catch (err) {
         lastErr = err;
         const errText = err instanceof Error ? err.message : String(err);
+        const lowerErr = errText.toLowerCase();
         console.log(`[Gemini Transcription Notice] model=${model} mimeType=${resolvedMimeType}`);
         if (
           errText.includes('401') ||
@@ -393,6 +405,19 @@ export async function transcribeMediaBlobWithBrowserGemini(params: {
         ) {
           throw new Error(
             'Gemini API authentication failed (401/403): API key not valid. Please check or select a valid GEMINI_API_KEY in the Settings > Secrets panel.'
+          );
+        }
+        if (
+          model === requestedModel &&
+          (lowerErr.includes('404') ||
+            lowerErr.includes('not_found') ||
+            lowerErr.includes('not found') ||
+            lowerErr.includes('not supported') ||
+            lowerErr.includes('unsupported') ||
+            lowerErr.includes('does not exist'))
+        ) {
+          throw new Error(
+            `AI Model "${requestedModel}" returned NOT_FOUND (404) or is unsupported for transcription. Please select another model (such as gemini-3.5-flash-lite, gemini-3.1-flash-lite, or gemini-4-hydrogen) from the AI Model dropdown and try again.`
           );
         }
       }
@@ -465,6 +490,7 @@ async function generateTranscriptWithBrowserGemini(
     mimeType: blob.type || project.mimeType || 'audio/mp3',
     duration,
     language: project.analysisConfig?.language,
+    aiModel: project.analysisConfig?.aiModel || getPersistedAiModel(),
   });
 
   const segments: TranscriptSegment[] = parsedItems.map((item) => ({

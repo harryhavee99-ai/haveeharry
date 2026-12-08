@@ -1055,6 +1055,93 @@ export const DEFAULT_HOOK_SCORING_WEIGHTS = {
   audioVisualQuality: 10,
 } as const;
 
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+
+export const AI_MODEL_STORAGE_KEY = 'skadoosh_selected_ai_model_v1';
+
+export interface AiModelOption {
+  id: string;
+  label: string;
+  badge: string;
+  description: string;
+}
+
+export const AI_MODEL_OPTIONS: AiModelOption[] = [
+  {
+    id: 'gemini-3.5-flash-lite',
+    label: 'gemini-3.5-flash-lite (Default)',
+    badge: 'Default',
+    description: 'Fast multimodal audio/video transcription & structured JSON captions',
+  },
+  {
+    id: 'gemini-3.1-flash-lite',
+    label: 'gemini-3.1-flash-lite',
+    badge: 'Flash Lite',
+    description: 'Low-latency Flash Lite model for rapid audio & video captioning',
+  },
+  {
+    id: 'gemini-4-hydrogen',
+    label: 'gemini-4-hydrogen (Gemini 4 Flash)',
+    badge: 'Flash',
+    description: 'Balanced multimodal reasoning & high-accuracy timestamps',
+  },
+  {
+    id: 'gemini-3.5-transcribe',
+    label: 'gemini-3.5-transcribe',
+    badge: 'Speech ASR',
+    description: 'Dedicated pre-recorded speech-to-text transcription model',
+  },
+  {
+    id: 'gemini-4-neon',
+    label: 'gemini-4-neon (Gemini 4 Pro)',
+    badge: 'Pro',
+    description: 'Pro-grade multimodal analysis, hook scoring & transcription',
+  },
+  {
+    id: 'gemini-4-carbon',
+    label: 'gemini-4-carbon',
+    badge: 'Deep',
+    description: 'Deep reasoning model for complex multi-speaker dialogue',
+  },
+];
+
+/**
+ * Normalizes a Gemini model identifier by stripping any leading `models/` prefix
+ * and trimming surrounding whitespace so SDK calls never fail due to formatting.
+ */
+export function normalizeGeminiModelId(raw?: string | null): string {
+  if (!raw || typeof raw !== 'string') return DEFAULT_GEMINI_MODEL;
+  const cleaned = raw.trim().replace(/^(?:models\/)+/i, '').trim();
+  return cleaned || DEFAULT_GEMINI_MODEL;
+}
+
+export function getPersistedAiModel(): string {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return DEFAULT_GEMINI_MODEL;
+  }
+  try {
+    const stored = window.localStorage.getItem(AI_MODEL_STORAGE_KEY);
+    return normalizeGeminiModelId(stored);
+  } catch {
+    return DEFAULT_GEMINI_MODEL;
+  }
+}
+
+export function setPersistedAiModel(modelId: string): string {
+  const normalized = normalizeGeminiModelId(modelId);
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.setItem(AI_MODEL_STORAGE_KEY, normalized);
+      window.dispatchEvent(
+        new CustomEvent('skadoosh-ai-model-change', { detail: { modelId: normalized } })
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+  return normalized;
+}
+
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   defaultLanguage: 'auto',
   defaultClipDuration: 60,
@@ -1067,5 +1154,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   defaultExportResolution: '1080p',
   defaultExportCodec: 'h264',
   defaultExportFps: 30,
+  defaultAiModel: DEFAULT_GEMINI_MODEL,
   hookScoringWeights: { ...DEFAULT_HOOK_SCORING_WEIGHTS },
 };
+

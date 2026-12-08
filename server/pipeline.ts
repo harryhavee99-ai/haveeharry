@@ -16,6 +16,7 @@ import type {
   VideoMetadata,
 } from '../shared/types.ts';
 import {
+  DEFAULT_GEMINI_MODEL,
   createDefaultAudioMix,
   createDefaultFraming,
   createDefaultMotionGraphics,
@@ -25,6 +26,7 @@ import {
   getVisualStylePreset,
   isAudioFilenameOrMime,
   isAudioProject,
+  normalizeGeminiModelId,
 } from '../shared/presets.ts';
 import { store } from './store.ts';
 import { logBackendError } from './logger.ts';
@@ -35,6 +37,7 @@ import {
   discoverHookCandidatesWithGemini,
   generateSampleSpokenAudio,
   isGeminiAuthenticationError,
+  isGeminiModelNotFoundOrUnsupportedError,
   parseTimestampedTranscriptLines,
   selectHighlightsWithGemini,
   smartFormatCaptionText,
@@ -1084,7 +1087,7 @@ export async function resyncProjectCaptionsWithAudio(
 export async function analyzeClipAudioAndGenerateCaptions(
   projectId: string,
   clipId: string,
-  options?: { language?: string }
+  options?: { language?: string; aiModel?: string }
 ): Promise<{
   project: ProjectRecord;
   clip: ClipRecord;
@@ -1157,6 +1160,12 @@ export async function analyzeClipAudioAndGenerateCaptions(
   }));
 
   const lang = options?.language?.trim() || project.analysisConfig.language || 'auto';
+  const activeModel = normalizeGeminiModelId(
+    options?.aiModel || project.analysisConfig.aiModel || DEFAULT_GEMINI_MODEL
+  );
+  if (options?.aiModel) {
+    project.analysisConfig.aiModel = activeModel;
+  }
   let rawSegments: TranscriptSegment[] = [];
   let mode: 'ai_transcribed_and_waveform_synced' | 'waveform_synced' = 'waveform_synced';
 
@@ -1170,6 +1179,7 @@ export async function analyzeClipAudioAndGenerateCaptions(
         chunkOffsetSeconds: clip.startTime,
         chunkDurationSeconds: clipDur,
         language: lang,
+        aiModel: activeModel,
       });
       if (res.detectedLanguage) project.detectedLanguage = res.detectedLanguage;
       rawSegments = res.segments;
@@ -1200,6 +1210,7 @@ export async function analyzeClipAudioAndGenerateCaptions(
           chunkOffsetSeconds: clip.startTime + desc.offsetSeconds,
           chunkDurationSeconds: desc.durationSeconds,
           language: lang,
+          aiModel: activeModel,
         });
         if (!project.detectedLanguage && res.detectedLanguage) {
           project.detectedLanguage = res.detectedLanguage;
@@ -2284,13 +2295,16 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
         if (!primaryPath) {
           continue;
         }
+        const activeAiModel = normalizeGeminiModelId(
+          project.analysisConfig.aiModel || DEFAULT_GEMINI_MODEL
+        );
         const pct = Math.round((i / audioPlan.length) * 100);
         updateStage(project, 'transcription', {
           status: 'running',
           progress: Math.max(5, pct),
           detail: isAudioOnlyProject
-            ? `Transcribing audio & syncing timestamps (segment ${i + 1} of ${audioPlan.length})...`
-            : `Transcribing segment ${i + 1} of ${audioPlan.length} with Gemini Speech-to-Text (${project.analysisConfig.language})...`,
+            ? `Transcribing audio & syncing timestamps with ${activeAiModel} (segment ${i + 1} of ${audioPlan.length})...`
+            : `Transcribing segment ${i + 1} of ${audioPlan.length} with ${activeAiModel} (${project.analysisConfig.language})...`,
         });
 
         try {
@@ -2301,6 +2315,7 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
             chunkOffsetSeconds: desc.offsetSeconds,
             chunkDurationSeconds: desc.durationSeconds,
             language: project.analysisConfig.language,
+            aiModel: activeAiModel,
           });
           if (res.segments.length === 0 && fallbackPath) {
             res = await transcribeAudioChunk({
@@ -2310,6 +2325,7 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
               chunkOffsetSeconds: desc.offsetSeconds,
               chunkDurationSeconds: desc.durationSeconds,
               language: project.analysisConfig.language,
+              aiModel: activeAiModel,
             });
           }
           if (!project.detectedLanguage && res.detectedLanguage) {
@@ -2331,6 +2347,9 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
             );
             break;
           }
+          if (isGeminiModelNotFoundOrUnsupportedError(chunkErr)) {
+            throw chunkErr;
+          }
           if (fallbackPath) {
             try {
               const fallbackRes = await transcribeAudioChunk({
@@ -2340,6 +2359,7 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
                 chunkOffsetSeconds: desc.offsetSeconds,
                 chunkDurationSeconds: desc.durationSeconds,
                 language: project.analysisConfig.language,
+                aiModel: activeAiModel,
               });
               if (!project.detectedLanguage && fallbackRes.detectedLanguage) {
                 project.detectedLanguage = fallbackRes.detectedLanguage;
@@ -2354,6 +2374,9 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
               store.upsertProject(project);
               continue;
             } catch (fallbackErr) {
+              if (isGeminiModelNotFoundOrUnsupportedError(fallbackErr)) {
+                throw fallbackErr;
+              }
               lastTranscriptionError = fallbackErr;
               console.log(
                 `[Pipeline Transcription Notice] Fallback chunk ${i + 1}/${audioPlan.length} skipped.`
@@ -2533,7 +2556,10 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
         progress: 35,
         detail: 'Analyzing active speaker coordinates across representative frames...',
       });
-      const framingPoints = await analyzeKeyframesForFraming(sampledKeyframes);
+      const framingPoints = await analyzeKeyframesForFraming(
+        sampledKeyframes,
+        project.analysisConfig.aiModel
+      );
       const updatedScenes: SceneMarker[] = project.scenes.map((scene) => {
         const closest = framingPoints.reduce<(typeof framingPoints)[number] | null>((best, curr) => {
           if (!best) return curr;
@@ -2577,6 +2603,7 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
           videoDuration: meta.duration,
           targetDuration: project.analysisConfig.targetClipDuration,
           desiredCount: project.analysisConfig.clipCount,
+          aiModel: project.analysisConfig.aiModel,
         });
 
         // Retry once with broader instruction if Pass 1 returned empty on valid video
@@ -2591,6 +2618,7 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
             desiredCount: Math.max(1, Math.min(3, project.analysisConfig.clipCount || 3)),
             customFocusPrompt:
               'Identify at least 1 strong standalone highlight moment covering the clearest insight or narrative arc in this footage.',
+            aiModel: project.analysisConfig.aiModel,
           });
         }
       } catch {
@@ -2761,6 +2789,7 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
           candidates: verificationPayload,
           videoDuration: meta.duration,
           targetDuration: project.analysisConfig.targetClipDuration,
+          aiModel: project.analysisConfig.aiModel,
         });
 
         const resultMap = new Map(verifiedResults.map((r) => [r.candidateIndex, r]));
@@ -3075,6 +3104,7 @@ export async function regenerateSingleClip(params: {
     excludeRanges: otherRanges,
     customFocusPrompt:
       params.focusPrompt || 'Pick a fresh, different compelling moment than the excluded ranges.',
+    aiModel: project.analysisConfig.aiModel,
   });
 
   if (highlights.length === 0) {

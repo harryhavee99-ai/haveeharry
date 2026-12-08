@@ -348,6 +348,7 @@ export interface AnalysisConfig {
   captionPresetId: string;
   stylePresetId: string;
   motionIntensity: MotionIntensity;
+  aiModel?: string;
 }
 
 export interface VideoMetadata {
@@ -471,6 +472,7 @@ export interface AppSettings {
   defaultExportResolution: ExportResolution;
   defaultExportCodec: ExportCodec;
   defaultExportFps: ExportFps;
+  defaultAiModel?: string;
   hookScoringWeights?: HookScoringWeights;
 }
 

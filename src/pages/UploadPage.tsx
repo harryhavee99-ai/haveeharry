@@ -38,8 +38,10 @@ import {
   CAPTION_PRESETS,
   SUPPORTED_LANGUAGES,
   VISUAL_STYLE_PRESETS,
+  getPersistedAiModel,
   isAudioFilenameOrMime,
   isAudioProject,
+  normalizeGeminiModelId,
 } from '../../shared/presets.ts';
 import { api } from '../lib/api.ts';
 import {
@@ -51,6 +53,7 @@ import {
 } from '../lib/browserFallback.ts';
 import { uploadManager, useUploadManager } from '../lib/uploadManager.ts';
 import { formatBytes, formatDurationHuman, formatTimestamp, isRtlText } from '../lib/format.ts';
+import { AiModelSelector } from '../components/AiModelSelector.tsx';
 
 interface UploadPageProps {
   settings: AppSettings;
@@ -147,19 +150,38 @@ export function UploadPage({
   );
   const [config, setConfig] = useState<AnalysisConfig>(
     () =>
-      uploadState.savedConfig ?? {
-        mode: 'auto_clips',
-        targetClipDuration: settings.defaultClipDuration,
-        clipCount: settings.defaultClipCount,
-        language: settings.defaultLanguage,
-        aspectRatio: 'original',
-        framingMode: settings.defaultFramingMode,
-        captionPresetId: settings.defaultCaptionPresetId,
-        stylePresetId: settings.defaultStylePresetId,
-        motionIntensity: settings.defaultMotionIntensity,
-      }
+      uploadState.savedConfig
+        ? {
+            ...uploadState.savedConfig,
+            aiModel: normalizeGeminiModelId(uploadState.savedConfig.aiModel || getPersistedAiModel()),
+          }
+        : {
+            mode: 'auto_clips',
+            targetClipDuration: settings.defaultClipDuration,
+            clipCount: settings.defaultClipCount,
+            language: settings.defaultLanguage,
+            aspectRatio: 'original',
+            framingMode: settings.defaultFramingMode,
+            captionPresetId: settings.defaultCaptionPresetId,
+            stylePresetId: settings.defaultStylePresetId,
+            motionIntensity: settings.defaultMotionIntensity,
+            aiModel: getPersistedAiModel(),
+          }
   );
   const processingMode: ProcessingMode = config.mode === 'captions_only' ? 'captions_only' : 'auto_clips';
+
+  useEffect(() => {
+    const handleModelSync = (e: Event) => {
+      const detail = (e as CustomEvent<string>).detail;
+      if (detail) {
+        setConfig((c) => ({ ...c, aiModel: normalizeGeminiModelId(detail) }));
+      } else {
+        setConfig((c) => ({ ...c, aiModel: getPersistedAiModel() }));
+      }
+    };
+    window.addEventListener('skadoosh-ai-model-change', handleModelSync);
+    return () => window.removeEventListener('skadoosh-ai-model-change', handleModelSync);
+  }, []);
 
   // Preserve configuration choices if the user explores other pages during an upload
   useEffect(() => {
@@ -526,7 +548,7 @@ export function UploadPage({
       </div>
 
       {displayError && (
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-red-500/12 border border-red-500/40 text-sm text-red-100 shadow-lg">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 p-4 rounded-xl bg-red-500/12 border border-red-500/40 text-sm text-red-100 shadow-lg">
           <div className="flex items-start gap-3">
             <AlertCircle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
             <div>
@@ -537,17 +559,27 @@ export function UploadPage({
               <p className="mt-0.5 text-red-200/95">{displayError}</p>
             </div>
           </div>
-          {uploadedProject && (
-            <button
-              type="button"
-              onClick={() => void handleAnalyze()}
-              disabled={startingAnalysis}
-              className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-red-500/25 hover:bg-red-500/35 border border-red-400/40 text-xs font-semibold text-white whitespace-nowrap shrink-0"
-            >
-              {startingAnalysis ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-              Retry Gemini Transcription
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <AiModelSelector
+              compact
+              value={config.aiModel}
+              onChange={(modelId) => {
+                setLocalError(null);
+                setConfig((c) => ({ ...c, aiModel: modelId }));
+              }}
+            />
+            {uploadedProject && (
+              <button
+                type="button"
+                onClick={() => void handleAnalyze()}
+                disabled={startingAnalysis}
+                className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-red-500/25 hover:bg-red-500/35 border border-red-400/40 text-xs font-semibold text-white whitespace-nowrap shrink-0"
+              >
+                {startingAnalysis ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                Retry Gemini Transcription
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -558,8 +590,8 @@ export function UploadPage({
             <div>
               <div className="text-sm font-semibold text-white">
                 {isUploadedAudio
-                  ? 'Transcribing audio & syncing timestamps with Gemini 2.5 Flash...'
-                  : 'Analyzing video track & generating time-synced captions with Gemini 2.5 Flash...'}
+                  ? `Transcribing audio & syncing timestamps with ${config.aiModel || getPersistedAiModel()}...`
+                  : `Analyzing video track & generating time-synced captions with ${config.aiModel || getPersistedAiModel()}...`}
               </div>
               <div className="text-xs text-emerald-300/90 mt-0.5">
                 {uploadedProject.pipelineStages.find((s) => s.status === 'running')?.detail ||
@@ -1416,9 +1448,19 @@ export function UploadPage({
               Workflow Mode &amp; Configuration
             </h2>
             <p className="text-xs text-zinc-400 mt-0.5">
-              Choose whether to auto-generate viral short clips or keep your entire original video unchanged with high-end captions.
+              Choose your Gemini AI model and decide whether to auto-generate viral short clips or keep your entire original video unchanged with high-end captions.
             </p>
           </div>
+
+          {/* AI Model Selector Dropdown */}
+          <AiModelSelector
+            value={config.aiModel}
+            onChange={(modelId) => {
+              setLocalError(null);
+              setConfig((c) => ({ ...c, aiModel: modelId }));
+            }}
+            showDescription
+          />
 
           {/* 2-Card Mode Selector */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">

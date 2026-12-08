@@ -18,6 +18,7 @@ import {
   VISUAL_STYLE_PRESETS,
 } from '../../shared/presets.ts';
 import { formatBytes } from '../lib/format.ts';
+import { AiModelSelector } from '../components/AiModelSelector.tsx';
 
 interface SettingsPageProps {
   settings: AppSettings;
@@ -79,9 +80,17 @@ export function SettingsPage({
 
       {/* Default Clipping & Styling Preferences */}
       <div className="p-6 rounded-xl studio-panel space-y-5">
-        <h2 className="font-display text-sm font-semibold text-white">
-          Default AI Analysis & Editing Preferences
-        </h2>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <h2 className="font-display text-sm font-semibold text-white">
+            Default AI Analysis &amp; Editing Preferences
+          </h2>
+        </div>
+
+        <AiModelSelector
+          value={draft.defaultAiModel}
+          onChange={(modelId) => setDraft((d) => ({ ...d, defaultAiModel: modelId }))}
+          showDescription
+        />
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           <div>

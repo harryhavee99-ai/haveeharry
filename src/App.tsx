@@ -30,6 +30,7 @@ import { api } from './lib/api.ts';
 import { formatBytes } from './lib/format.ts';
 import { uploadManager, useUploadManager } from './lib/uploadManager.ts';
 import { Sidebar } from './components/Sidebar.tsx';
+import { AiModelSelector } from './components/AiModelSelector.tsx';
 import { DashboardPage } from './pages/DashboardPage.tsx';
 import { UploadPage } from './pages/UploadPage.tsx';
 import { AnalysisPage } from './pages/AnalysisPage.tsx';
@@ -578,35 +579,38 @@ export default function App() {
             </div>
           </div>
 
-          <button
-            onClick={() => setActivePage('upload')}
-            className={`inline-flex items-center gap-2 h-9 px-3.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-              isBgUploadInProgress
-                ? 'bg-[#059669]/20 hover:bg-[#059669]/30 border-[#D4AF37]/45 text-[#FEFCE8]'
-                : 'bg-[#0E1913] hover:bg-[#14251C] border-[#D4AF37]/25 text-[#FEFCE8]'
-            }`}
-          >
-            {activeUploadInfo?.state === 'uploading' ||
-            activeUploadInfo?.state === 'verifying' ||
-            activeUploadInfo?.state === 'assembling' ? (
-              <Loader2 className="w-3.5 h-3.5 text-[#F5C451] animate-spin" />
-            ) : (
-              <UploadCloud className="w-3.5 h-3.5 text-[#F5C451]" />
-            )}
-            <span className="tabular-nums">
-              {activeUploadInfo?.state === 'uploading'
-                ? `Uploading ${activeUploadInfo.percentage}%`
-                : activeUploadInfo?.state === 'verifying'
-                  ? 'Verifying Chunks...'
-                  : activeUploadInfo?.state === 'assembling'
-                    ? 'Finalizing Upload...'
-                    : activeUploadInfo?.state === 'paused'
-                      ? `Upload Paused (${activeUploadInfo.percentage}%)`
-                      : activeUploadInfo?.state === 'error'
-                        ? 'Resume Upload'
-                        : 'Upload Video'}
-            </span>
-          </button>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <AiModelSelector compact />
+            <button
+              onClick={() => setActivePage('upload')}
+              className={`inline-flex items-center gap-2 h-9 px-3.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                isBgUploadInProgress
+                  ? 'bg-[#059669]/20 hover:bg-[#059669]/30 border-[#D4AF37]/45 text-[#FEFCE8]'
+                  : 'bg-[#0E1913] hover:bg-[#14251C] border-[#D4AF37]/25 text-[#FEFCE8]'
+              }`}
+            >
+              {activeUploadInfo?.state === 'uploading' ||
+              activeUploadInfo?.state === 'verifying' ||
+              activeUploadInfo?.state === 'assembling' ? (
+                <Loader2 className="w-3.5 h-3.5 text-[#F5C451] animate-spin" />
+              ) : (
+                <UploadCloud className="w-3.5 h-3.5 text-[#F5C451]" />
+              )}
+              <span className="tabular-nums">
+                {activeUploadInfo?.state === 'uploading'
+                  ? `Uploading ${activeUploadInfo.percentage}%`
+                  : activeUploadInfo?.state === 'verifying'
+                    ? 'Verifying Chunks...'
+                    : activeUploadInfo?.state === 'assembling'
+                      ? 'Finalizing Upload...'
+                      : activeUploadInfo?.state === 'paused'
+                        ? `Upload Paused (${activeUploadInfo.percentage}%)`
+                        : activeUploadInfo?.state === 'error'
+                          ? 'Resume Upload'
+                          : 'Upload Video'}
+              </span>
+            </button>
+          </div>
         </header>
 
         {/* Persistent Background Upload Dock — stays live while exploring any other page */}

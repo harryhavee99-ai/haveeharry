@@ -47,6 +47,20 @@ export function sanitizeErrorMessage(err: unknown, fallback = 'An unexpected ser
     .replace(/key=[A-Za-z0-9\-_]+/gi, 'key=[REDACTED]')
     .replace(/\/app\/applet\/[^\s"']+/g, '[server-path]');
 
+  // Preserve explicit AI Model NOT_FOUND / unsupported messages so the UI can show which model failed
+  if (clean.startsWith('AI Model "') || clean.includes('returned NOT_FOUND')) {
+    return clean.slice(0, 400);
+  }
+  if (
+    clean.includes('NOT_FOUND') ||
+    clean.includes('is not found for API version') ||
+    clean.includes('not supported for generateContent')
+  ) {
+    const modelMatch = clean.match(/models\/([A-Za-z0-9._\-]+)/i);
+    const failedModel = modelMatch ? modelMatch[1] : 'selected model';
+    return `AI Model "${failedModel}" returned NOT_FOUND (404) or is unsupported for transcription/generation. Please select another model (such as gemini-3.5-flash-lite, gemini-3.1-flash-lite, or gemini-4-hydrogen) from the AI Model dropdown and try again.`;
+  }
+
   // Map common Gemini / FFmpeg errors into actionable safe messages
   if (
     clean.includes('API_KEY_INVALID') ||

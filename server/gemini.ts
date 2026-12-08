@@ -12,7 +12,9 @@ import type {
   WordTiming,
 } from '../shared/types.ts';
 import {
+  DEFAULT_GEMINI_MODEL,
   DEFAULT_HOOK_SCORING_WEIGHTS,
+  normalizeGeminiModelId,
   resolveMediaMimeType,
 } from '../shared/presets.ts';
 
@@ -183,12 +185,42 @@ function recordModelCooldown(modelName: string, err: unknown): void {
   }
 }
 
-function getOrderedCandidateModels<T extends string>(
-  preferredModels: readonly T[]
-): T[] {
-  const normalized = preferredModels.map((m) => m.replace(/^models\//i, '') as T);
-  const available = normalized.filter((m) => isModelAvailable(m));
-  const cooling = normalized.filter((m) => !isModelAvailable(m));
+export function isGeminiModelNotFoundOrUnsupportedError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes('404') ||
+    msg.includes('not_found') ||
+    msg.includes('not found') ||
+    msg.includes('not supported for generatecontent') ||
+    msg.includes('is not supported') ||
+    msg.includes('unsupported model') ||
+    msg.includes('does not exist')
+  );
+}
+
+export function buildModelNotFoundMessage(modelName: string): string {
+  const normalized = normalizeGeminiModelId(modelName);
+  return `AI Model "${normalized}" returned NOT_FOUND (404) or is unsupported for transcription/generation. Please select another model (such as gemini-3.5-flash-lite, gemini-3.1-flash-lite, or gemini-4-hydrogen) from the AI Model dropdown and try again.`;
+}
+
+function getOrderedCandidateModels(
+  preferredModels: readonly string[],
+  selectedAiModel?: string | null
+): string[] {
+  const normalizedSelected = selectedAiModel ? normalizeGeminiModelId(selectedAiModel) : null;
+  const baseList = normalizedSelected
+    ? [
+        normalizedSelected,
+        ...preferredModels
+          .map((m) => normalizeGeminiModelId(m))
+          .filter((m) => m !== normalizedSelected),
+      ]
+    : preferredModels.map((m) => normalizeGeminiModelId(m));
+  const available = baseList.filter((m) => isModelAvailable(m));
+  const cooling = baseList.filter((m) => !isModelAvailable(m));
+  if (normalizedSelected && !available.includes(normalizedSelected)) {
+    return [normalizedSelected, ...available, ...cooling.filter((m) => m !== normalizedSelected)];
+  }
   return [...available, ...cooling];
 }
 
@@ -711,6 +743,7 @@ export async function transcribeAudioChunk(params: {
   chunkOffsetSeconds: number;
   chunkDurationSeconds: number;
   language: string;
+  aiModel?: string;
 }): Promise<ChunkTranscriptionResult> {
   const ai = getClient();
   if (!fs.existsSync(params.audioPath)) {
@@ -729,6 +762,7 @@ export async function transcribeAudioChunk(params: {
   const resolvedMimeType = resolveMediaMimeType(params.audioPath, params.mimeType);
   const FIFTEEN_MB = 15 * 1024 * 1024;
   const languageDirective = buildLanguageDirective(params.language);
+  const requestedModel = normalizeGeminiModelId(params.aiModel || DEFAULT_GEMINI_MODEL);
 
   let mediaPart:
     | { inlineData: { data: string; mimeType: string } }
@@ -818,17 +852,16 @@ export async function transcribeAudioChunk(params: {
       },
     };
 
-    const candidateModels = getOrderedCandidateModels([
-      'gemini-3.5-flash-lite',
-      'gemini-3.1-flash-lite',
-      'gemini-4-hydrogen',
-    ] as const);
+    const candidateModels = getOrderedCandidateModels(
+      ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+      requestedModel
+    );
 
     let parsedItems: StructuredCaptionItem[] | null = null;
     let lastModelErr: unknown = null;
 
     for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
-      const modelName = candidateModels[mIdx];
+      const modelName = normalizeGeminiModelId(candidateModels[mIdx]);
       const hasNextFallback = mIdx < candidateModels.length - 1;
       try {
         const t1 = Date.now();
@@ -888,6 +921,11 @@ export async function transcribeAudioChunk(params: {
           throw new Error(authMsg);
         }
         recordModelCooldown(modelName, err);
+        if (modelName === requestedModel && isGeminiModelNotFoundOrUnsupportedError(err)) {
+          const notFoundMsg = buildModelNotFoundMessage(modelName);
+          console.log(`[Gemini Model Notice] ${notFoundMsg}`);
+          throw new Error(notFoundMsg);
+        }
         console.log(
           `[Gemini Transcription Notice] Model ${modelName} did not complete chunk ${params.chunkIndex} (mimeType: ${resolvedMimeType}).`
         );
@@ -900,6 +938,9 @@ export async function transcribeAudioChunk(params: {
     }
 
     if (!parsedItems) {
+      if (isGeminiModelNotFoundOrUnsupportedError(lastModelErr)) {
+        throw new Error(buildModelNotFoundMessage(requestedModel));
+      }
       const errMsg =
         lastModelErr instanceof Error
           ? lastModelErr.message
@@ -954,11 +995,12 @@ export async function transcribeAudioChunk(params: {
 }
 
 /**
- * Analyzes sampled video keyframes with multi-model fallback (gemini-3.1-flash-lite -> gemini-4-hydrogen)
+ * Analyzes sampled video keyframes with multi-model fallback (gemini-3.5-flash-lite -> gemini-3.1-flash-lite -> gemini-4-hydrogen)
  * to determine active speaker focal point (X, Y) and scene descriptions for 9:16 Auto Reframe and Face Tracking.
  */
 export async function analyzeKeyframesForFraming(
-  keyframes: Array<{ time: number; filePath: string }>
+  keyframes: Array<{ time: number; filePath: string }>,
+  aiModel?: string
 ): Promise<Array<{ time: number; speakerX: number; speakerY: number; description: string }>> {
   if (keyframes.length === 0) return [];
   const ai = getClient('v1beta');
@@ -987,13 +1029,12 @@ export async function analyzeKeyframesForFraming(
       'For each numbered video frame above, estimate the primary active speaker or subject focal point normalized coordinates: speakerX (0.0 left edge to 1.0 right edge, default 0.5 if centered or no face), speakerY (0.0 top edge to 1.0 bottom edge, default 0.42), and a concise 5-10 word visual description.',
   });
 
-  const candidateModels = getOrderedCandidateModels([
-    'gemini-3.5-flash-lite',
-    'gemini-3.1-flash-lite',
-    'gemini-4-hydrogen',
-  ]);
+  const candidateModels = getOrderedCandidateModels(
+    ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+    aiModel
+  );
   for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
-    const modelName = candidateModels[mIdx];
+    const modelName = normalizeGeminiModelId(candidateModels[mIdx]);
     const hasNextFallback = mIdx < candidateModels.length - 1;
     try {
       const t0 = Date.now();
@@ -1221,6 +1262,7 @@ export async function discoverHookCandidatesWithGemini(params: {
   desiredCount: number;
   excludeRanges?: Array<{ start: number; end: number }>;
   customFocusPrompt?: string;
+  aiModel?: string;
 }): Promise<DiscoveredHookCandidate[]> {
   const ai = getClient('v1beta');
 
@@ -1429,14 +1471,13 @@ export async function discoverHookCandidatesWithGemini(params: {
 
     let parsed: DiscoveredHookCandidate[] | null = null;
     let lastDiscErr: unknown = null;
-    const candidateModels = getOrderedCandidateModels([
-      'gemini-3.5-flash-lite',
-      'gemini-3.1-flash-lite',
-      'gemini-4-hydrogen',
-    ]);
+    const candidateModels = getOrderedCandidateModels(
+      ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+      params.aiModel
+    );
 
     for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
-      const modelName = candidateModels[mIdx];
+      const modelName = normalizeGeminiModelId(candidateModels[mIdx]);
       const hasNextFallback = mIdx < candidateModels.length - 1;
       try {
         parsed = await withTimeout(
@@ -1537,6 +1578,7 @@ export async function verifyHookCandidatesWithGemini(params: {
   }>;
   videoDuration: number;
   targetDuration: number;
+  aiModel?: string;
 }): Promise<VerifiedHookCandidateResult[]> {
   if (params.candidates.length === 0) return [];
   const ai = getClient('v1beta');
@@ -1639,14 +1681,13 @@ export async function verifyHookCandidatesWithGemini(params: {
     };
 
     let verifiedBatch: VerifiedHookCandidateResult[] | null = null;
-    const candidateModels = getOrderedCandidateModels([
-      'gemini-3.5-flash-lite',
-      'gemini-3.1-flash-lite',
-      'gemini-4-hydrogen',
-    ]);
+    const candidateModels = getOrderedCandidateModels(
+      ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+      params.aiModel
+    );
 
     for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
-      const modelName = candidateModels[mIdx];
+      const modelName = normalizeGeminiModelId(candidateModels[mIdx]);
       const hasNextFallback = mIdx < candidateModels.length - 1;
       try {
         const t0 = Date.now();
@@ -1714,6 +1755,7 @@ export async function selectHighlightsWithGemini(params: {
   desiredCount: number; // 0 means maximum possible non-overlapping
   excludeRanges?: Array<{ start: number; end: number }>;
   customFocusPrompt?: string;
+  aiModel?: string;
 }): Promise<SelectedHighlight[]> {
   const ai = getClient();
 
@@ -1857,14 +1899,13 @@ export async function selectHighlightsWithGemini(params: {
 
     let parsed: SelectedHighlight[] | null = null;
     let lastHlErr: unknown = null;
-    const candidateModels = getOrderedCandidateModels([
-      'gemini-3.5-flash-lite',
-      'gemini-3.1-flash-lite',
-      'gemini-4-hydrogen',
-    ]);
+    const candidateModels = getOrderedCandidateModels(
+      ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+      params.aiModel
+    );
 
     for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
-      const modelName = candidateModels[mIdx];
+      const modelName = normalizeGeminiModelId(candidateModels[mIdx]);
       const hasNextFallback = mIdx < candidateModels.length - 1;
       try {
         parsed = await withTimeout(

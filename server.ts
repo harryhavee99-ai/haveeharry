@@ -780,6 +780,10 @@ async function createServer() {
         captionPresetId: analysisConfig?.captionPresetId ?? settings.defaultCaptionPresetId,
         stylePresetId: analysisConfig?.stylePresetId ?? settings.defaultStylePresetId,
         motionIntensity: analysisConfig?.motionIntensity ?? settings.defaultMotionIntensity,
+        aiModel: (analysisConfig?.aiModel || settings.defaultAiModel || 'gemini-3.5-flash-lite')
+          .trim()
+          .replace(/^(?:models\/)+/i, '')
+          .trim(),
       },
       pipelineStages: createInitialPipelineStages(),
       completedAudioChunks: 0,
@@ -1223,7 +1227,21 @@ async function createServer() {
 
     const body = req.body as { analysisConfig?: Partial<AnalysisConfig>; restartHighlightsOnly?: boolean };
     if (body?.analysisConfig) {
-      project.analysisConfig = { ...project.analysisConfig, ...body.analysisConfig };
+      const normalizedConfig = { ...body.analysisConfig };
+      if (normalizedConfig.aiModel) {
+        normalizedConfig.aiModel = normalizedConfig.aiModel.trim().replace(/^(?:models\/)+/i, '').trim();
+      }
+      project.analysisConfig = { ...project.analysisConfig, ...normalizedConfig };
+    }
+    if (project.status === 'failed' || project.transcript.length === 0) {
+      project.errorMessage = undefined;
+      project.failedStage = undefined;
+      for (const s of project.pipelineStages) {
+        if (s.status === 'failed' || (project.transcript.length === 0 && s.key === 'transcription')) {
+          s.status = 'pending';
+          s.progress = 0;
+        }
+      }
     }
     if (body?.restartHighlightsOnly) {
       const resetKeys = new Set([
@@ -1519,6 +1537,7 @@ async function createServer() {
       captionPresetId?: string;
       autoRender?: boolean;
       language?: string;
+      aiModel?: string;
     };
 
     const chosenPresetId =
@@ -1528,6 +1547,9 @@ async function createServer() {
 
     if (typeof body.language === 'string' && body.language.trim()) {
       project.analysisConfig.language = body.language.trim();
+    }
+    if (typeof body.aiModel === 'string' && body.aiModel.trim()) {
+      project.analysisConfig.aiModel = body.aiModel.trim().replace(/^(?:models\/)+/i, '').trim();
     }
     project.analysisConfig.captionPresetId = chosenPresetId;
 
@@ -1651,10 +1673,11 @@ async function createServer() {
   app.post('/api/projects/:id/clips/:clipId/analyze-audio-captions', async (req, res) => {
     try {
       const language = typeof req.body?.language === 'string' ? req.body.language : undefined;
+      const aiModel = typeof req.body?.aiModel === 'string' ? req.body.aiModel : undefined;
       const result = await analyzeClipAudioAndGenerateCaptions(
         req.params.id,
         req.params.clipId,
-        { language }
+        { language, aiModel }
       );
       res.json(result);
     } catch (err) {
@@ -1710,7 +1733,41 @@ async function createServer() {
           speaker?: string;
         }>;
         detectedLanguage?: string;
+        aiModel?: string;
+        errorMessage?: string;
       };
+      if (body.errorMessage && typeof body.errorMessage === 'string' && body.errorMessage.trim()) {
+        const project = store.getProject(req.params.id);
+        if (!project) return res.status(404).json({ error: 'Project not found.' });
+        if (body.aiModel) {
+          project.analysisConfig.aiModel = body.aiModel.trim().replace(/^(?:models\/)+/i, '').trim();
+        }
+        project.status = 'failed';
+        project.failedStage = 'transcription';
+        project.errorMessage = body.errorMessage.trim();
+        for (const s of project.pipelineStages) {
+          if (s.key === 'transcription') {
+            s.status = 'failed';
+            s.detail = project.errorMessage;
+          }
+        }
+        project.updatedAt = new Date().toISOString();
+        store.upsertProject(project);
+        return res.json({
+          project,
+          clip: project.clips[0],
+          alignedSegments: 0,
+          wordCount: 0,
+          mode: 'ai_transcribed_and_waveform_synced',
+        });
+      }
+      if (body.aiModel) {
+        const project = store.getProject(req.params.id);
+        if (project) {
+          project.analysisConfig.aiModel = body.aiModel.trim().replace(/^(?:models\/)+/i, '').trim();
+          store.upsertProject(project);
+        }
+      }
       const result = await syncBrowserTranscriptIntoProject({
         projectId: req.params.id,
         clipId: body.clipId,
