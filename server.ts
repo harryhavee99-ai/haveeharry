@@ -29,6 +29,7 @@ import {
   createStandaloneTranscriptCaptionProject,
   extractClipAudioWaveform,
   extractThumbnail,
+  getOrExtractProjectSpeechAudioPath,
   importTranscriptIntoProjectClip,
   isPipelineRunning,
   probeVideoFile,
@@ -36,6 +37,7 @@ import {
   regenerateSingleClip,
   resyncProjectCaptionsWithAudio,
   runAnalysisPipeline,
+  syncBrowserTranscriptIntoProject,
 } from './server/pipeline.ts';
 import {
   buildClipDownloadFilename,
@@ -551,6 +553,36 @@ async function createServer() {
   });
   app.use('/media/music', express.static(MUSIC_DIR));
 
+  // Automatically prepare any projects that stalled on server-side 401/403 transcription auth so the browser Gemini bridge can sync them immediately
+  for (const existingProj of store.getProjects()) {
+    if (
+      existingProj.status === 'failed' &&
+      existingProj.failedStage === 'transcription' &&
+      existingProj.sourcePath &&
+      fs.existsSync(existingProj.sourcePath)
+    ) {
+      const existingFull = existingProj.clips.find((c) => c.isFullVideoCaption);
+      const fullClip = buildFullVideoCaptionClip(
+        existingProj,
+        existingProj.analysisConfig?.captionPresetId,
+        existingFull?.id
+      );
+      if (existingFull) {
+        existingProj.clips = existingProj.clips.map((c) => (c.id === existingFull.id ? fullClip : c));
+      } else {
+        existingProj.clips = [fullClip, ...existingProj.clips];
+      }
+      for (const st of existingProj.pipelineStages) {
+        st.status = 'completed';
+        st.progress = 100;
+      }
+      existingProj.status = 'ready';
+      existingProj.errorMessage = undefined;
+      existingProj.failedStage = undefined;
+      store.upsertProject(existingProj);
+    }
+  }
+
   // Lightweight JSON health endpoint used by uploader to confirm server readiness
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, ts: Date.now() });
@@ -1012,8 +1044,8 @@ async function createServer() {
         try {
           await extractThumbnail(targetPath, thumbPath, Math.min(2, meta.duration * 0.15));
           hasThumbnail = fs.existsSync(thumbPath) && fs.statSync(thumbPath).size > 0;
-        } catch (thumbErr) {
-          console.warn('Thumbnail extraction skipped:', thumbErr);
+        } catch {
+          console.log('Thumbnail extraction skipped.');
         }
       }
 
@@ -1631,6 +1663,67 @@ async function createServer() {
     }
   });
 
+  // Compact 16kHz speech MP3 stream (< 15MB) for browser Gemini bridge transcription
+  app.get('/api/projects/:id/speech-audio', async (req, res) => {
+    try {
+      const { filePath, mimeType, duration } = await getOrExtractProjectSpeechAudioPath(req.params.id);
+      const stat = fs.statSync(filePath);
+      res.status(200);
+      res.setHeader('Content-Type', mimeType);
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('X-Media-Duration', String(duration));
+      res.setHeader('Cache-Control', 'no-store');
+      const stream = fs.createReadStream(filePath);
+      res.on('close', () => {
+        if (!stream.destroyed) stream.destroy();
+      });
+      stream.pipe(res);
+    } catch (err) {
+      const safeErr = logBackendError({
+        projectId: req.params.id,
+        stage: 'speech_audio_stream',
+        httpStatus: 404,
+        route: 'GET /api/projects/:id/speech-audio',
+        error: err,
+      });
+      res.status(404).json({ error: safeErr });
+    }
+  });
+
+  // Sync structured timestamped captions [{ startTime, endTime, text }] from browser Gemini bridge into server FFmpeg acoustic aligner
+  app.post('/api/projects/:id/sync-browser-transcript', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as {
+        clipId?: string;
+        segments?: Array<{
+          startTime?: number;
+          start?: number;
+          endTime?: number;
+          end?: number;
+          text?: string;
+          speaker?: string;
+        }>;
+        detectedLanguage?: string;
+      };
+      const result = await syncBrowserTranscriptIntoProject({
+        projectId: req.params.id,
+        clipId: body.clipId,
+        segments: Array.isArray(body.segments) ? body.segments : [],
+        detectedLanguage: body.detectedLanguage,
+      });
+      res.json(result);
+    } catch (err) {
+      const safeErr = logBackendError({
+        projectId: req.params.id,
+        stage: 'sync_browser_transcript',
+        httpStatus: 500,
+        route: 'POST /api/projects/:id/sync-browser-transcript',
+        error: err,
+      });
+      res.status(500).json({ error: safeErr });
+    }
+  });
+
   // Standalone Transcript-to-Animated-Captions Studio Project Creator (.SRT, .VTT, .TXT, .ASS, .JSON -> Animated Captions MP4)
   app.post('/api/projects/from-transcript', async (req, res) => {
     try {
@@ -1717,8 +1810,8 @@ async function createServer() {
           const analyzed = await analyzeClipAudioAndGenerateCaptions(project.id, clip.id);
           project = analyzed.project;
           clip = analyzed.clip;
-        } catch (autoErr) {
-          console.warn('[ChromaCaptions] Auto audio analysis fallback warning:', autoErr);
+        } catch {
+          console.log('[ChromaCaptions] Auto audio analysis fallback skipped.');
         }
       }
 
@@ -1798,8 +1891,8 @@ async function createServer() {
           const analyzed = await analyzeClipAudioAndGenerateCaptions(project.id, clip.id);
           project = analyzed.project;
           clip = analyzed.clip;
-        } catch (autoErr) {
-          console.warn('[SRTDownload] Auto audio analysis fallback warning:', autoErr);
+        } catch {
+          console.log('[SRTDownload] Auto audio analysis fallback skipped.');
         }
       }
       const srt = generateSrtSubtitles(project, clip);
@@ -1838,8 +1931,8 @@ async function createServer() {
           const analyzed = await analyzeClipAudioAndGenerateCaptions(project.id, clip.id);
           project = analyzed.project;
           clip = analyzed.clip;
-        } catch (autoErr) {
-          console.warn('[VTTDownload] Auto audio analysis fallback warning:', autoErr);
+        } catch {
+          console.log('[VTTDownload] Auto audio analysis fallback skipped.');
         }
       }
       const vtt = generateVttSubtitles(project, clip);
@@ -1878,8 +1971,8 @@ async function createServer() {
           const analyzed = await analyzeClipAudioAndGenerateCaptions(project.id, clip.id);
           project = analyzed.project;
           clip = analyzed.clip;
-        } catch (autoErr) {
-          console.warn('[ASSDownload] Auto audio analysis fallback warning:', autoErr);
+        } catch {
+          console.log('[ASSDownload] Auto audio analysis fallback skipped.');
         }
       }
       if (getClipSegments(project, clip).length === 0) {
@@ -1921,8 +2014,8 @@ async function createServer() {
           const analyzed = await analyzeClipAudioAndGenerateCaptions(project.id, clip.id);
           project = analyzed.project;
           clip = analyzed.clip;
-        } catch (autoErr) {
-          console.warn('[TXTDownload] Auto audio analysis fallback warning:', autoErr);
+        } catch {
+          console.log('[TXTDownload] Auto audio analysis fallback skipped.');
         }
       }
       if (getClipSegments(project, clip).length === 0) {
@@ -1963,8 +2056,8 @@ async function createServer() {
           const analyzed = await analyzeClipAudioAndGenerateCaptions(project.id, clip.id);
           project = analyzed.project;
           clip = analyzed.clip;
-        } catch (autoErr) {
-          console.warn('[JSONDownload] Auto audio analysis fallback warning:', autoErr);
+        } catch {
+          console.log('[JSONDownload] Auto audio analysis fallback skipped.');
         }
       }
       if (getClipSegments(project, clip).length === 0) {

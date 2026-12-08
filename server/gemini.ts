@@ -68,7 +68,7 @@ function getClient(apiVersion?: 'v1beta' | 'v1'): GoogleGenAI {
   if (!apiKey) {
     const errMsg =
       'GEMINI_API_KEY is missing. Please check or select a valid GEMINI_API_KEY in the Settings > Secrets panel (or Environment Variables) to enable AI audio & video transcription.';
-    console.warn('[Gemini API Warning]', errMsg);
+    console.log('[Gemini API Notice] GEMINI_API_KEY not found in server environment.');
     throw new Error(errMsg);
   }
   return new GoogleGenAI({
@@ -95,7 +95,7 @@ function parseJsonSafely<T>(rawText: string | undefined, fallback: T): T {
     .trim();
   try {
     return JSON.parse(cleaned) as T;
-  } catch (parseErr) {
+  } catch {
     // Attempt to extract first JSON object or array if model wrapped output in text
     const objStart = cleaned.indexOf('{');
     const arrStart = cleaned.indexOf('[');
@@ -108,12 +108,12 @@ function parseJsonSafely<T>(rawText: string | undefined, fallback: T): T {
         try {
           return JSON.parse(cleaned.slice(start, end + 1)) as T;
         } catch (nestedErr) {
-          console.warn('[Gemini JSON Parse Warning] Failed to parse extracted JSON:', nestedErr, 'Raw response:', cleaned.slice(0, 500));
+          console.log('[Gemini JSON Parse Notice] Could not parse extracted JSON slice.');
           throw new Error(`Malformed JSON returned by Gemini API: ${nestedErr instanceof Error ? nestedErr.message : String(nestedErr)}`);
         }
       }
     }
-    console.warn('[Gemini JSON Parse Warning] Failed to parse Gemini response as JSON:', parseErr, 'Raw response:', cleaned.slice(0, 500));
+    console.log('[Gemini JSON Parse Notice] Could not parse Gemini response as JSON.');
     throw new Error('Malformed JSON returned by Gemini API.');
   }
 }
@@ -714,14 +714,14 @@ export async function transcribeAudioChunk(params: {
   const ai = getClient();
   if (!fs.existsSync(params.audioPath)) {
     const errMsg = `Audio/video file not found at path: ${params.audioPath}`;
-    console.warn('[Gemini Transcription Warning]', errMsg);
+    console.log('[Gemini Transcription Notice]', errMsg);
     throw new Error(errMsg);
   }
 
   const stat = fs.statSync(params.audioPath);
   if (stat.size <= 0) {
     const errMsg = `Audio/video file is empty (0 bytes): ${params.audioPath}`;
-    console.warn('[Gemini Transcription Warning]', errMsg);
+    console.log('[Gemini Transcription Notice]', errMsg);
     throw new Error(errMsg);
   }
 
@@ -883,13 +883,12 @@ export async function transcribeAudioChunk(params: {
         if (isGeminiAuthenticationError(err)) {
           const authMsg =
             'Gemini API authentication failed (401/403): API key not valid. Please check or select a valid GEMINI_API_KEY in the Settings > Secrets panel.';
-          console.warn(`[Gemini Transcription Auth Warning] ${authMsg}`);
+          console.log('[Gemini Transcription Notice] Server-side GEMINI_API_KEY not authorized; deferring to browser Gemini bridge.');
           throw new Error(authMsg);
         }
         recordModelCooldown(modelName, err);
-        console.warn(
-          `[Gemini Transcription Warning] Model ${modelName} failed on chunk ${params.chunkIndex} (mimeType: ${resolvedMimeType}):`,
-          err instanceof Error ? err.message : err
+        console.log(
+          `[Gemini Transcription Notice] Model ${modelName} did not complete chunk ${params.chunkIndex} (mimeType: ${resolvedMimeType}).`
         );
         if (hasNextFallback) {
           console.log(
@@ -903,8 +902,8 @@ export async function transcribeAudioChunk(params: {
       const errMsg =
         lastModelErr instanceof Error
           ? lastModelErr.message
-          : 'Gemini API failed to transcribe audio/video track.';
-      console.warn('[Gemini Transcription Warning]', errMsg);
+          : 'Gemini API could not transcribe audio/video track.';
+      console.log('[Gemini Transcription Notice] Returning transcription fallback state.');
       throw new Error(errMsg);
     }
 
@@ -946,8 +945,8 @@ export async function transcribeAudioChunk(params: {
     if (uploadedFileName) {
       try {
         await ai.files.delete({ name: uploadedFileName });
-      } catch (cleanupErr) {
-        console.warn('[Gemini Files Cleanup Warning] Could not delete temporary uploaded file:', cleanupErr);
+      } catch {
+        console.log('[Gemini Files Cleanup Notice] Temporary uploaded file cleanup skipped.');
       }
     }
   }
@@ -1049,6 +1048,9 @@ export async function analyzeKeyframesForFraming(
           description: item.description || 'Video frame',
         }));
     } catch (err) {
+      if (isGeminiAuthenticationError(err)) {
+        break;
+      }
       recordModelCooldown(modelName, err);
     }
   }

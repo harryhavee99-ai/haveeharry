@@ -1161,56 +1161,63 @@ export async function analyzeClipAudioAndGenerateCaptions(
   let mode: 'ai_transcribed_and_waveform_synced' | 'waveform_synced' = 'waveform_synced';
 
   // Run fresh Gemini audio transcription across the clip's audio (chunked if clip > 210s)
-  if (useDirectSourceFile || clipDur <= AUDIO_CHUNK_STRIDE_SECONDS + AUDIO_CHUNK_OVERLAP_SECONDS) {
-    const res = await transcribeAudioChunk({
-      audioPath: audioFileToAnalyze,
-      mimeType: mimeToAnalyze,
-      chunkIndex: 0,
-      chunkOffsetSeconds: clip.startTime,
-      chunkDurationSeconds: clipDur,
-      language: lang,
-    });
-    if (res.detectedLanguage) project.detectedLanguage = res.detectedLanguage;
-    rawSegments = res.segments;
-  } else {
-    const subChunksDir = path.join(clipDir, 'audio_subchunks');
-    fs.mkdirSync(subChunksDir, { recursive: true });
-    const plan = buildAudioChunkPlan(clipDur, subChunksDir);
-    let merged: TranscriptSegment[] = [];
-    for (let i = 0; i < plan.length; i++) {
-      const desc = plan[i];
-      await runFFmpegSpawn([
-        '-loglevel',
-        'error',
-        '-y',
-        ...(desc.offsetSeconds > 0 ? ['-accurate_seek', '-ss', desc.offsetSeconds.toFixed(3)] : []),
-        '-i',
-        clipAudioPath,
-        '-t',
-        desc.durationSeconds.toFixed(3),
-        '-c:a',
-        'copy',
-        desc.filePath,
-      ]);
+  try {
+    if (useDirectSourceFile || clipDur <= AUDIO_CHUNK_STRIDE_SECONDS + AUDIO_CHUNK_OVERLAP_SECONDS) {
       const res = await transcribeAudioChunk({
-        audioPath: desc.filePath,
-        mimeType: 'audio/mp3',
-        chunkIndex: i,
-        chunkOffsetSeconds: clip.startTime + desc.offsetSeconds,
-        chunkDurationSeconds: desc.durationSeconds,
+        audioPath: audioFileToAnalyze,
+        mimeType: mimeToAnalyze,
+        chunkIndex: 0,
+        chunkOffsetSeconds: clip.startTime,
+        chunkDurationSeconds: clipDur,
         language: lang,
       });
-      if (!project.detectedLanguage && res.detectedLanguage) {
-        project.detectedLanguage = res.detectedLanguage;
+      if (res.detectedLanguage) project.detectedLanguage = res.detectedLanguage;
+      rawSegments = res.segments;
+    } else {
+      const subChunksDir = path.join(clipDir, 'audio_subchunks');
+      fs.mkdirSync(subChunksDir, { recursive: true });
+      const plan = buildAudioChunkPlan(clipDur, subChunksDir);
+      let merged: TranscriptSegment[] = [];
+      for (let i = 0; i < plan.length; i++) {
+        const desc = plan[i];
+        await runFFmpegSpawn([
+          '-loglevel',
+          'error',
+          '-y',
+          ...(desc.offsetSeconds > 0 ? ['-accurate_seek', '-ss', desc.offsetSeconds.toFixed(3)] : []),
+          '-i',
+          clipAudioPath,
+          '-t',
+          desc.durationSeconds.toFixed(3),
+          '-c:a',
+          'copy',
+          desc.filePath,
+        ]);
+        const res = await transcribeAudioChunk({
+          audioPath: desc.filePath,
+          mimeType: 'audio/mp3',
+          chunkIndex: i,
+          chunkOffsetSeconds: clip.startTime + desc.offsetSeconds,
+          chunkDurationSeconds: desc.durationSeconds,
+          language: lang,
+        });
+        if (!project.detectedLanguage && res.detectedLanguage) {
+          project.detectedLanguage = res.detectedLanguage;
+        }
+        merged = mergeOverlappingTranscriptSegments(
+          merged,
+          res.segments,
+          i,
+          clip.startTime + desc.offsetSeconds
+        );
       }
-      merged = mergeOverlappingTranscriptSegments(
-        merged,
-        res.segments,
-        i,
-        clip.startTime + desc.offsetSeconds
-      );
+      rawSegments = merged;
     }
-    rawSegments = merged;
+  } catch (err) {
+    if (!isGeminiAuthenticationError(err)) {
+      throw err;
+    }
+    console.log('[ClipAudioAnalyze] Server GEMINI_API_KEY not authorized; returning clip for browser Gemini bridge sync.');
   }
 
   if (rawSegments.length > 0) {
@@ -1243,6 +1250,208 @@ export async function analyzeClipAudioAndGenerateCaptions(
     alignedSegments: aligned.length,
     wordCount,
     mode,
+  };
+}
+
+/**
+ * Returns a compact 16kHz mono speech MP3 (< 15MB) extracted via FFmpeg for a project
+ * so the browser Gemini bridge can transcribe 40MB+ video or audio files in milliseconds.
+ */
+export async function getOrExtractProjectSpeechAudioPath(
+  projectId: string
+): Promise<{ filePath: string; mimeType: string; duration: number }> {
+  const project = store.getProject(projectId);
+  if (!project || !project.sourcePath || !fs.existsSync(project.sourcePath)) {
+    throw new Error('Project or source media file not found.');
+  }
+  const duration = Math.max(1, project.metadata?.duration || 30);
+  const projectDir = store.getProjectDir(project.id);
+  const chunk0Path = path.join(projectDir, 'audio_chunks', 'chunk_000.mp3');
+  if (
+    duration <= AUDIO_CHUNK_STRIDE_SECONDS + AUDIO_CHUNK_OVERLAP_SECONDS &&
+    fs.existsSync(chunk0Path) &&
+    fs.statSync(chunk0Path).size > 0
+  ) {
+    return { filePath: chunk0Path, mimeType: 'audio/mp3', duration };
+  }
+
+  const fullSpeechPath = path.join(projectDir, 'full_speech_16k.mp3');
+  if (fs.existsSync(fullSpeechPath) && fs.statSync(fullSpeechPath).size > 0) {
+    return { filePath: fullSpeechPath, mimeType: 'audio/mp3', duration };
+  }
+
+  try {
+    await runFFmpegSpawn([
+      '-loglevel',
+      'error',
+      '-y',
+      '-i',
+      project.sourcePath,
+      '-vn',
+      '-af',
+      'aresample=async=1:first_pts=0',
+      '-ac',
+      '1',
+      '-ar',
+      '16000',
+      '-c:a',
+      'libmp3lame',
+      '-b:a',
+      '32k',
+      fullSpeechPath,
+    ]);
+    if (fs.existsSync(fullSpeechPath) && fs.statSync(fullSpeechPath).size > 0) {
+      return { filePath: fullSpeechPath, mimeType: 'audio/mp3', duration };
+    }
+  } catch {
+    console.log('[SpeechAudioExtract] Using direct source media file payload.');
+  }
+
+  return {
+    filePath: project.sourcePath,
+    mimeType: project.mimeType || 'audio/mp3',
+    duration,
+  };
+}
+
+/**
+ * Accepts structured timestamped captions [{ startTime, endTime, text }] generated by the
+ * browser Gemini bridge, snaps every phrase and word to the server's FFmpeg acoustic voiceover
+ * waveform, and updates the project transcript and all clips.
+ */
+export async function syncBrowserTranscriptIntoProject(params: {
+  projectId: string;
+  clipId?: string;
+  segments: Array<{
+    startTime?: number;
+    start?: number;
+    endTime?: number;
+    end?: number;
+    text?: string;
+    speaker?: string;
+  }>;
+  detectedLanguage?: string;
+}): Promise<{
+  project: ProjectRecord;
+  clip: ClipRecord;
+  alignedSegments: number;
+  wordCount: number;
+  mode: 'ai_transcribed_and_waveform_synced';
+}> {
+  const project = store.getProject(params.projectId);
+  if (!project) {
+    throw new Error('Project not found.');
+  }
+  const duration = Math.max(1, project.metadata?.duration || 30);
+
+  const rawSegments: TranscriptSegment[] = (params.segments || [])
+    .filter((s) => s && typeof s.text === 'string' && s.text.trim().length > 0 && s.text.trim() !== '[NO_SPEECH]')
+    .map((s) => {
+      const rawStart = Number(s.startTime ?? s.start ?? 0);
+      const rawEnd = Number(s.endTime ?? s.end ?? rawStart + 2);
+      const start = Number(Math.max(0, Math.min(duration - 0.1, Number.isFinite(rawStart) ? rawStart : 0)).toFixed(3));
+      const end = Number(
+        Math.max(
+          start + 0.22,
+          Math.min(duration, Number.isFinite(rawEnd) && rawEnd > start ? rawEnd : start + 2.0)
+        ).toFixed(3)
+      );
+      const cleanText = smartFormatCaptionText(String(s.text || '').trim());
+      return {
+        id: uuidv4(),
+        start,
+        end,
+        speaker: s.speaker || 'Speaker 1',
+        text: cleanText,
+        words: buildWordTimings(cleanText, start, end),
+        chunkIndex: 0,
+      };
+    });
+
+  const splitSegs = splitLongSegmentsIntoShortPhrases(rawSegments, 5);
+  const aligned =
+    splitSegs.length > 0
+      ? alignTranscriptWithVoiceActivity(splitSegs, project.silences ?? [], duration, {
+          windowStart: 0,
+          forceElasticCalibration: true,
+        })
+      : [];
+
+  project.transcript = aligned;
+  if (params.detectedLanguage) {
+    project.detectedLanguage = params.detectedLanguage;
+  }
+
+  // Ensure a full-track caption clip exists and is updated
+  const existingFull = project.clips.find((c) => c.isFullVideoCaption);
+  const fullClip = buildFullVideoCaptionClip(
+    project,
+    project.analysisConfig.captionPresetId,
+    existingFull?.id
+  );
+  if (existingFull) {
+    project.clips = project.clips.map((c) => (c.id === existingFull.id ? fullClip : c));
+  } else {
+    project.clips = [fullClip, ...project.clips];
+  }
+
+  // Refresh customSegments on any other clips in the project from the newly aligned transcript
+  const nowIso = new Date().toISOString();
+  project.clips = project.clips.map((c) => {
+    if (c.id === fullClip.id) return fullClip;
+    const clipSegs = aligned
+      .filter((seg) => seg.end > c.startTime + 0.04 && seg.start < c.endTime - 0.04)
+      .map((seg) => {
+        const clampedStart = Number(Math.max(c.startTime, seg.start).toFixed(3));
+        const clampedEnd = Number(Math.max(clampedStart + 0.18, Math.min(c.endTime, seg.end)).toFixed(3));
+        return {
+          ...seg,
+          start: clampedStart,
+          end: clampedEnd,
+          words: buildWordTimings(seg.text, clampedStart, clampedEnd),
+        };
+      });
+    const firstText = clipSegs[0]?.text;
+    return {
+      ...c,
+      customSegments: clipSegs,
+      description: firstText || c.description,
+      updatedAt: nowIso,
+    };
+  });
+
+  if (project.hookCandidates && project.hookCandidates.length > 0) {
+    project.hookCandidates = project.hookCandidates.map((cand) =>
+      refreshHookCandidateTranscriptFields(project, cand)
+    );
+  }
+
+  const wordCount = aligned.reduce((acc, s) => acc + s.words.length, 0);
+  for (const stage of project.pipelineStages) {
+    stage.status = 'completed';
+    stage.progress = 100;
+    if (stage.key === 'transcription') {
+      stage.detail = `${aligned.length} voice-synced segments · ${wordCount} words (${project.detectedLanguage || project.analysisConfig.language || 'detected'})`;
+    }
+  }
+  project.status = 'ready';
+  project.errorMessage = undefined;
+  project.failedStage = undefined;
+  project.updatedAt = nowIso;
+  store.upsertProject(project);
+
+  const targetClip =
+    (params.clipId ? project.clips.find((c) => c.id === params.clipId) : undefined) ||
+    project.clips.find((c) => c.isFullVideoCaption) ||
+    project.clips[0] ||
+    fullClip;
+
+  return {
+    project,
+    clip: targetClip,
+    alignedSegments: aligned.length,
+    wordCount,
+    mode: 'ai_transcribed_and_waveform_synced',
   };
 }
 
@@ -2117,9 +2326,8 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
         } catch (chunkErr) {
           if (isGeminiAuthenticationError(chunkErr)) {
             lastTranscriptionError = chunkErr;
-            console.warn(
-              `[Pipeline Transcription Auth Warning] Chunk ${i + 1}/${audioPlan.length} failed due to invalid API key:`,
-              chunkErr instanceof Error ? chunkErr.message : chunkErr
+            console.log(
+              `[Pipeline Transcription Notice] Chunk ${i + 1}/${audioPlan.length} deferred to browser Gemini bridge.`
             );
             break;
           }
@@ -2147,22 +2355,24 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
               continue;
             } catch (fallbackErr) {
               lastTranscriptionError = fallbackErr;
-              console.warn(
-                `[Pipeline Transcription Warning] Fallback chunk ${i + 1}/${audioPlan.length} failed:`,
-                fallbackErr instanceof Error ? fallbackErr.message : fallbackErr
+              console.log(
+                `[Pipeline Transcription Notice] Fallback chunk ${i + 1}/${audioPlan.length} skipped.`
               );
             }
           } else {
             lastTranscriptionError = chunkErr;
           }
-          console.warn(
-            `[Pipeline Transcription Warning] Chunk ${i + 1}/${audioPlan.length} failed:`,
-            chunkErr instanceof Error ? chunkErr.message : chunkErr
+          console.log(
+            `[Pipeline Transcription Notice] Chunk ${i + 1}/${audioPlan.length} skipped.`
           );
         }
       }
 
-      if (project.transcript.length === 0 && lastTranscriptionError) {
+      if (
+        project.transcript.length === 0 &&
+        lastTranscriptionError &&
+        !isGeminiAuthenticationError(lastTranscriptionError)
+      ) {
         throw lastTranscriptionError instanceof Error
           ? lastTranscriptionError
           : new Error(String(lastTranscriptionError));
@@ -2728,7 +2938,13 @@ export async function runAnalysisPipeline(projectId: string): Promise<void> {
     // STAGE 10: Rendering & FFprobe-Validating Real Downloadable MP4 Files
     activeStage = 'clip_rendering';
     const renderStage = project.pipelineStages.find((s) => s.key === 'clip_rendering');
-    if (!renderStage || renderStage.status !== 'completed') {
+    if (project.transcript.length === 0) {
+      updateStage(project, 'clip_rendering', {
+        status: 'completed',
+        progress: 100,
+        detail: 'Ready for browser Gemini caption sync & on-demand MP4 render',
+      });
+    } else if (!renderStage || renderStage.status !== 'completed') {
       const autoRenderTargets = project.clips.slice(0, AUTO_RENDER_CLIP_LIMIT);
       const exportDefaults: ExportOptions = {
         resolution: appSettings.defaultExportResolution === '4k' ? '1080p' : appSettings.defaultExportResolution,

@@ -16,10 +16,12 @@ import {
   formatTxtFromSegments,
   formatVttFromSegments,
   getBrowserProjectClip,
+  getLocalVideoBlob,
   handleBrowserFallbackRequest,
   isStaticBrowserMode,
   registerLocalVideoFile,
   storeBrowserUploadChunk,
+  transcribeMediaBlobWithBrowserGemini,
 } from './browserFallback.ts';
 import { isAudioFilenameOrMime, resolveMediaMimeType } from '../../shared/presets.ts';
 
@@ -164,7 +166,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
         await new Promise((r) => setTimeout(r, 1200 * attempt));
         continue;
       }
-      console.warn(`[API Request Warning] ${method} ${url} -> HTTP ${res.status}:`, apiErr.message);
+      console.log(`[API Request Notice] ${method} ${url} -> HTTP ${res.status}`);
       throw apiErr;
     }
 
@@ -210,6 +212,124 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   throw new Error('Server is temporarily unavailable. Please try again.');
 }
 
+const inFlightBrowserTranscriptSyncs = new Map<
+  string,
+  Promise<{
+    project: ProjectRecord;
+    clip: ClipRecord;
+    alignedSegments: number;
+    wordCount: number;
+    mode: 'ai_transcribed_and_waveform_synced';
+  } | null>
+>();
+const attemptedBrowserTranscriptProjects = new Set<string>();
+
+async function syncProjectTranscriptViaBrowserBridge(
+  project: ProjectRecord,
+  options?: { clipId?: string; language?: string; force?: boolean }
+): Promise<{
+  project: ProjectRecord;
+  clip: ClipRecord;
+  alignedSegments: number;
+  wordCount: number;
+  mode: 'ai_transcribed_and_waveform_synced';
+} | null> {
+  if (isStaticBrowserMode()) {
+    return null;
+  }
+  if (!options?.force && project.transcript && project.transcript.length > 0) {
+    return null;
+  }
+  if (project.metadata?.audioCodec === 'none') {
+    return null;
+  }
+  if (!options?.force && attemptedBrowserTranscriptProjects.has(project.id)) {
+    return null;
+  }
+  const existing = inFlightBrowserTranscriptSyncs.get(project.id);
+  if (existing) {
+    return existing;
+  }
+
+  const task = (async () => {
+    attemptedBrowserTranscriptProjects.add(project.id);
+    try {
+      let mediaBlob: Blob | undefined;
+      let mimeType = 'audio/mp3';
+      let duration = Math.max(1, project.metadata?.duration || 30);
+
+      try {
+        const res = await fetch(`/api/projects/${project.id}/speech-audio`, {
+          credentials: 'include',
+        });
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (res.ok && !ct.includes('text/html') && !ct.includes('application/json')) {
+          mediaBlob = await res.blob();
+          mimeType = ct || 'audio/mp3';
+          const durHeader = Number(res.headers.get('x-media-duration'));
+          if (Number.isFinite(durHeader) && durHeader > 0) {
+            duration = durHeader;
+          }
+        }
+      } catch {
+        // Fall back to local file blob if speech-audio endpoint is unavailable
+      }
+
+      if (!mediaBlob || mediaBlob.size === 0) {
+        const localBlob = getLocalVideoBlob(project.id);
+        if (localBlob && localBlob.size > 0) {
+          mediaBlob = localBlob;
+          mimeType = localBlob.type || project.mimeType || 'audio/mp3';
+        }
+      }
+
+      if (!mediaBlob || mediaBlob.size === 0) {
+        return null;
+      }
+
+      const language = options?.language || project.analysisConfig?.language || 'auto';
+      const parsedItems = await transcribeMediaBlobWithBrowserGemini({
+        blob: mediaBlob,
+        filename:
+          mimeType.startsWith('audio/mp3') || mimeType.startsWith('audio/mpeg')
+            ? 'speech.mp3'
+            : project.originalFilename,
+        mimeType,
+        duration,
+        language,
+      });
+
+      if (parsedItems.length === 0) {
+        return null;
+      }
+
+      const synced = await requestJson<{
+        project: ProjectRecord;
+        clip: ClipRecord;
+        alignedSegments: number;
+        wordCount: number;
+        mode: 'ai_transcribed_and_waveform_synced';
+      }>(`/api/projects/${project.id}/sync-browser-transcript`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clipId: options?.clipId,
+          segments: parsedItems,
+          detectedLanguage: language,
+        }),
+      });
+      return synced;
+    } catch {
+      return null;
+    } finally {
+      inFlightBrowserTranscriptSyncs.delete(project.id);
+    }
+  })();
+
+  inFlightBrowserTranscriptSyncs.set(project.id, task);
+  return task;
+}
+
 export const api = {
   getCapabilities: () =>
     requestJson<{
@@ -228,10 +348,40 @@ export const api = {
 
   getMusicTracks: () => requestJson<MusicTrack[]>('/api/music'),
 
-  getProjects: () => requestJson<ProjectRecord[]>('/api/projects'),
+  getProjects: async () => {
+    const projects = await requestJson<ProjectRecord[]>('/api/projects');
+    const pendingProj = projects.find(
+      (p) =>
+        p.status === 'ready' &&
+        (!p.transcript || p.transcript.length === 0) &&
+        p.metadata?.audioCodec !== 'none' &&
+        !attemptedBrowserTranscriptProjects.has(p.id)
+    );
+    if (pendingProj) {
+      const synced = await syncProjectTranscriptViaBrowserBridge(pendingProj);
+      if (synced?.project) {
+        return projects.map((p) => (p.id === synced.project.id ? synced.project : p));
+      }
+    }
+    return projects;
+  },
 
-  getProject: (id: string) =>
-    requestJson<ProjectRecord & { isRunning?: boolean }>(`/api/projects/${id}`),
+  getProject: async (id: string) => {
+    const proj = await requestJson<ProjectRecord & { isRunning?: boolean }>(`/api/projects/${id}`);
+    if (
+      proj &&
+      !proj.isRunning &&
+      proj.status === 'ready' &&
+      (!proj.transcript || proj.transcript.length === 0) &&
+      proj.metadata?.audioCodec !== 'none'
+    ) {
+      const synced = await syncProjectTranscriptViaBrowserBridge(proj);
+      if (synced?.project) {
+        return { ...synced.project, isRunning: false };
+      }
+    }
+    return proj;
+  },
 
   deleteProject: (id: string) =>
     requestJson<{ deleted: boolean }>(`/api/projects/${id}`, { method: 'DELETE' }),
@@ -311,8 +461,8 @@ export const api = {
       speechIslands: Array<{ start: number; end: number }>;
     }>(`/api/projects/${projectId}/clips/${clipId}/waveform?bars=${bars}`),
 
-  analyzeClipAudioCaptions: (projectId: string, clipId: string, language?: string) =>
-    requestJson<{
+  analyzeClipAudioCaptions: async (projectId: string, clipId: string, language?: string) => {
+    const res = await requestJson<{
       project: ProjectRecord;
       clip: ClipRecord;
       alignedSegments: number;
@@ -322,7 +472,19 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ language }),
-    }),
+    });
+    if (res.alignedSegments === 0) {
+      const synced = await syncProjectTranscriptViaBrowserBridge(res.project, {
+        clipId,
+        language,
+        force: true,
+      });
+      if (synced) {
+        return synced;
+      }
+    }
+    return res;
+  },
 
   createProjectFromTranscript: (payload: {
     name?: string;

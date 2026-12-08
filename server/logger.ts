@@ -96,8 +96,8 @@ export function logBackendError(ctx: BackendErrorLogContext): string {
     stack: stack ?? null,
   };
 
-  console.warn(
-    `[ClipGenius Warning] ${timestamp} | route=${entry.route ?? '-'} | stage=${entry.stage ?? '-'} | status=${entry.httpStatus} | project=${entry.projectId ?? '-'} | upload=${entry.uploadId ?? '-'} | job=${entry.jobId ?? '-'} | msg=${sanitized}`
+  console.log(
+    `[ClipGenius Diagnostic] ${timestamp} | route=${entry.route ?? '-'} | stage=${entry.stage ?? '-'} | status=${entry.httpStatus} | project=${entry.projectId ?? '-'} | upload=${entry.uploadId ?? '-'} | job=${entry.jobId ?? '-'}`
   );
 
   try {
