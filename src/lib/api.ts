@@ -20,6 +20,7 @@ import {
   handleBrowserFallbackRequest,
   isStaticBrowserMode,
   registerLocalVideoFile,
+  renderClipVideoInBrowser,
   storeBrowserUploadChunk,
   transcribeMediaBlobWithBrowserGemini,
 } from './browserFallback.ts';
@@ -717,6 +718,25 @@ export const api = {
     clipId: string,
     fallbackName = 'SkaDoosh_Captioned_Original'
   ): Promise<{ filename: string; fileSize: number }> => {
+    if (isStaticBrowserMode()) {
+      const { project, clip } = getBrowserProjectClip(projectId, clipId);
+      if (!project || !clip) throw new Error('Clip not found.');
+      const rendered = await renderClipVideoInBrowser({
+        project,
+        clip,
+        options: { resolution: 'original', codec: 'h264', fps: 30, embedCaptions: true, includeMusic: false },
+      });
+      const filename = `${fallbackName.replace(/[^a-zA-Z0-9-_]/g, '_') || 'video'}_captioned.mp4`;
+      const link = document.createElement('a');
+      link.href = rendered.url;
+      link.download = filename;
+      link.rel = 'noopener';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      return { filename, fileSize: rendered.blob.size };
+    }
+
     const res = await fetch(`/api/projects/${projectId}/clips/${clipId}/download-softsub`, {
       method: 'GET',
       credentials: 'include',
@@ -766,6 +786,36 @@ export const api = {
     fallbackName = 'SkaDoosh_Chroma_Green_Captions',
     options?: { chromaColor?: string; includeAudio?: boolean; resolution?: string }
   ): Promise<{ filename: string; fileSize: number }> => {
+    if (isStaticBrowserMode()) {
+      const { project, clip } = getBrowserProjectClip(projectId, clipId);
+      if (!project || !clip) throw new Error('Clip not found.');
+      const rendered = await renderClipVideoInBrowser({
+        project,
+        clip,
+        chromaColor: options?.chromaColor || '#00FF00',
+        options: {
+          resolution: (options?.resolution as ExportOptions['resolution']) || '1080p',
+          codec: 'h264',
+          fps: 30,
+          embedCaptions: true,
+          includeMusic: false,
+        },
+      });
+      const filename = `${fallbackName.replace(/[^a-zA-Z0-9-_]/g, '_') || 'captions'}_chroma_green_captions.mp4`;
+      try {
+        const link = document.createElement('a');
+        link.href = rendered.url;
+        link.download = filename;
+        link.rel = 'noopener';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(rendered.url), 15_000);
+      }
+      return { filename, fileSize: rendered.blob.size };
+    }
+
     const params = new URLSearchParams();
     if (options?.chromaColor) params.set('color', options.chromaColor);
     if (options?.includeAudio !== undefined) params.set('includeAudio', String(options.includeAudio));
@@ -938,6 +988,22 @@ export const api = {
   },
 
   downloadProjectZip: async (projectId: string, fallbackName = 'clipgenius_clips'): Promise<void> => {
+    if (isStaticBrowserMode()) {
+      const project = await api.getProject(projectId);
+      const renderedClips = (project.clips || []).filter(
+        (c) => c.renderStatus === 'export_ready' || c.renderedVideoUrl
+      );
+      const targetClips = renderedClips.length > 0 ? renderedClips : (project.clips || []).slice(0, 3);
+      if (targetClips.length === 0) {
+        throw new Error('No clips available to download. Generate clips first.');
+      }
+      for (const clip of targetClips) {
+        await api.downloadClipMp4(projectId, clip.id);
+        await api.downloadClipSubtitleFile(projectId, clip.id, 'srt', clip.title);
+      }
+      return;
+    }
+
     const res = await fetch(`/api/projects/${projectId}/download-zip`, {
       method: 'GET',
       credentials: 'include',
@@ -1381,8 +1447,7 @@ export function createResumableUploader(params: {
     blob: Blob
   ): Promise<{ status: number; text: string; contentType: string; responseUrl: string }> => {
     if (isStaticBrowserMode() && projectId) {
-      registerLocalVideoFile(projectId, file);
-      storeBrowserUploadChunk(projectId, chunkIdx, blob);
+      storeBrowserUploadChunk(projectId, chunkIdx);
       inFlightChunkBytes.set(chunkIdx, blob.size);
       emit('uploading');
       return Promise.resolve({

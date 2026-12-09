@@ -129,6 +129,12 @@ export function UploadPage({
   const [editableSegments, setEditableSegments] = useState<TranscriptSegment[]>([]);
   const [editingSegmentId, setEditingSegmentId] = useState<string | null>(null);
   const [savingCaptions, setSavingCaptions] = useState(false);
+  const saveCaptionsTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSavePayloadRef = useRef<{
+    projectId: string;
+    clip: ClipRecord;
+    segments: TranscriptSegment[];
+  } | null>(null);
 
   // Transcript-to-Animated-Captions Studio state
   const [transcriptTitle, setTranscriptTitle] = useState('SkaDoosh Animated Captions');
@@ -239,7 +245,25 @@ export function UploadPage({
     }
   };
 
-  const handleUpdateSegmentInline = async (
+  // Flush any pending debounced caption save on unmount
+  useEffect(() => {
+    return () => {
+      if (saveCaptionsTimeoutRef.current) {
+        clearTimeout(saveCaptionsTimeoutRef.current);
+        saveCaptionsTimeoutRef.current = null;
+      }
+      const pending = pendingSavePayloadRef.current;
+      if (pending && onSaveClip) {
+        pendingSavePayloadRef.current = null;
+        void onSaveClip(pending.projectId, {
+          ...pending.clip,
+          customSegments: pending.segments,
+        }).catch(() => {});
+      }
+    };
+  }, [onSaveClip]);
+
+  const handleUpdateSegmentInline = (
     segmentId: string,
     patch: { start?: number; end?: number; text?: string }
   ) => {
@@ -265,17 +289,34 @@ export function UploadPage({
     setEditableSegments(nextSegments);
 
     if (uploadedProject && primaryClip && onSaveClip) {
-      setSavingCaptions(true);
-      try {
-        await onSaveClip(uploadedProject.id, {
-          ...primaryClip,
-          customSegments: nextSegments,
-        });
-      } catch (err) {
-        console.warn('[Caption Save Warning]', err);
-      } finally {
-        setSavingCaptions(false);
+      pendingSavePayloadRef.current = {
+        projectId: uploadedProject.id,
+        clip: primaryClip,
+        segments: nextSegments,
+      };
+      if (saveCaptionsTimeoutRef.current) {
+        clearTimeout(saveCaptionsTimeoutRef.current);
       }
+      setSavingCaptions(true);
+      saveCaptionsTimeoutRef.current = setTimeout(async () => {
+        saveCaptionsTimeoutRef.current = null;
+        const payload = pendingSavePayloadRef.current;
+        if (!payload) {
+          setSavingCaptions(false);
+          return;
+        }
+        pendingSavePayloadRef.current = null;
+        try {
+          await onSaveClip(payload.projectId, {
+            ...payload.clip,
+            customSegments: payload.segments,
+          });
+        } catch (err) {
+          console.warn('[Caption Save Warning]', err);
+        } finally {
+          setSavingCaptions(false);
+        }
+      }, 350);
     }
   };
 

@@ -346,11 +346,24 @@ export default function App() {
   const handleSaveClip = async (projectId: string, clip: ClipRecord): Promise<ClipRecord> => {
     const updated = await api.updateClip(projectId, clip.id, clip);
     setProjects((prev) =>
-      prev.map((p) =>
-        p.id === projectId
-          ? { ...p, clips: p.clips.map((c) => (c.id === updated.id ? updated : c)) }
-          : p
-      )
+      prev.map((p) => {
+        if (p.id !== projectId) return p;
+        const nextClips = p.clips.map((c) => (c.id === updated.id ? updated : c));
+        let nextTranscript = p.transcript;
+        if (updated.customSegments && updated.customSegments.length > 0) {
+          if (updated.isFullVideoCaption || nextClips.length <= 1) {
+            nextTranscript = updated.customSegments;
+          } else {
+            const byId = new Map(updated.customSegments.map((s) => [s.id, s]));
+            nextTranscript = (p.transcript || []).map((seg) => byId.get(seg.id) || seg);
+          }
+        }
+        return {
+          ...p,
+          clips: nextClips,
+          transcript: nextTranscript,
+        };
+      })
     );
     return updated;
   };
@@ -429,6 +442,28 @@ export default function App() {
   ) => {
     const job = await api.exportClip(projectId, clipId, options ?? {});
     setExportJobs((prev) => [job, ...prev]);
+    if (job.status === 'completed' && job.outputUrl) {
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === projectId
+            ? {
+                ...p,
+                clips: p.clips.map((c) =>
+                  c.id === clipId
+                    ? {
+                        ...c,
+                        renderStatus: 'export_ready',
+                        editingStatus: 'rendered',
+                        renderedVideoUrl: job.outputUrl,
+                        renderedFileSize: job.fileSize ?? c.renderedFileSize,
+                      }
+                    : c
+                ),
+              }
+            : p
+        )
+      );
+    }
   };
 
   const handleExportBatch = async (
@@ -438,6 +473,31 @@ export default function App() {
   ) => {
     const res = await api.exportBatch(projectId, clipIds, options);
     setExportJobs((prev) => [...res.jobs, ...prev]);
+    const completedByClip = new Map(
+      res.jobs.filter((j) => j.status === 'completed' && j.outputUrl).map((j) => [j.clipId, j])
+    );
+    if (completedByClip.size > 0) {
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === projectId
+            ? {
+                ...p,
+                clips: p.clips.map((c) => {
+                  const job = completedByClip.get(c.id);
+                  if (!job) return c;
+                  return {
+                    ...c,
+                    renderStatus: 'export_ready',
+                    editingStatus: 'rendered',
+                    renderedVideoUrl: job.outputUrl,
+                    renderedFileSize: job.fileSize ?? c.renderedFileSize,
+                  };
+                }),
+              }
+            : p
+        )
+      );
+    }
   };
 
   const handleUpdateHookCandidate = async (

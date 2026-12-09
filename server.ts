@@ -1432,6 +1432,14 @@ async function createServer() {
     }
 
     project.clips[idx] = updated;
+    if (Array.isArray(patch.customSegments) && patch.customSegments.length > 0) {
+      if (updated.isFullVideoCaption || project.clips.length <= 1) {
+        project.transcript = patch.customSegments;
+      } else {
+        const byId = new Map(patch.customSegments.map((s) => [s.id, s]));
+        project.transcript = (project.transcript || []).map((seg) => byId.get(seg.id) || seg);
+      }
+    }
     store.upsertProject(project);
     res.json(updated);
   });

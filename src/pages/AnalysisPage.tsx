@@ -41,14 +41,41 @@ export function AnalysisPage({ project, onResumeOrStart, onNavigate }: AnalysisP
     setMediaCurrentTime(0);
   }, [project?.id, project?.sourceUrl]);
 
+  const effectiveTranscript = useMemo(() => {
+    if (!project) return [];
+    const fullClip = project.clips.find((c) => c.isFullVideoCaption);
+    if (fullClip?.customSegments && fullClip.customSegments.length > 0) {
+      return fullClip.customSegments;
+    }
+    if (
+      project.clips.length === 1 &&
+      project.clips[0].customSegments &&
+      project.clips[0].customSegments.length > 0
+    ) {
+      return project.clips[0].customSegments;
+    }
+    if (project.transcript && project.transcript.length > 0) {
+      const editedMap = new Map<string, (typeof project.transcript)[number]>();
+      for (const c of project.clips) {
+        for (const seg of c.customSegments || []) {
+          editedMap.set(seg.id, seg);
+        }
+      }
+      if (editedMap.size > 0) {
+        return project.transcript.map((s) => editedMap.get(s.id) || s);
+      }
+    }
+    return project.transcript || [];
+  }, [project]);
+
   const filteredTranscript = useMemo(() => {
     if (!project) return [];
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return project.transcript;
-    return project.transcript.filter(
+    if (!q) return effectiveTranscript;
+    return effectiveTranscript.filter(
       (s) => s.text.toLowerCase().includes(q) || s.speaker.toLowerCase().includes(q)
     );
-  }, [project, searchQuery]);
+  }, [project, effectiveTranscript, searchQuery]);
 
   if (!project) {
     return (
@@ -74,7 +101,7 @@ export function AnalysisPage({ project, onResumeOrStart, onNavigate }: AnalysisP
   );
 
   const activeCaptionSegment =
-    project.transcript.find(
+    effectiveTranscript.find(
       (s) => mediaCurrentTime >= s.start - 0.05 && mediaCurrentTime <= s.end + 0.1
     ) || null;
 
@@ -103,14 +130,14 @@ export function AnalysisPage({ project, onResumeOrStart, onNavigate }: AnalysisP
   };
 
   const handleDownloadSubtitle = (format: 'srt' | 'vtt' | 'txt' | 'json') => {
-    if (project.transcript.length === 0) return;
+    if (effectiveTranscript.length === 0) return;
     const baseName = (project.name || 'captions').replace(/[^a-zA-Z0-9-_]/g, '_') || 'captions';
     if (format === 'srt') {
-      triggerDownloadFile(formatSrtFromSegments(project.transcript, 0), `${baseName}.srt`, 'text/plain;charset=utf-8');
+      triggerDownloadFile(formatSrtFromSegments(effectiveTranscript, 0), `${baseName}.srt`, 'text/plain;charset=utf-8');
     } else if (format === 'vtt') {
-      triggerDownloadFile(formatVttFromSegments(project.transcript, 0), `${baseName}.vtt`, 'text/vtt;charset=utf-8');
+      triggerDownloadFile(formatVttFromSegments(effectiveTranscript, 0), `${baseName}.vtt`, 'text/vtt;charset=utf-8');
     } else if (format === 'txt') {
-      triggerDownloadFile(formatTxtFromSegments(project.transcript, 0, true), `${baseName}.txt`, 'text/plain;charset=utf-8');
+      triggerDownloadFile(formatTxtFromSegments(effectiveTranscript, 0, true), `${baseName}.txt`, 'text/plain;charset=utf-8');
     } else if (format === 'json') {
       const dummyClip: ClipRecord =
         project.clips[0] ||
@@ -122,7 +149,7 @@ export function AnalysisPage({ project, onResumeOrStart, onNavigate }: AnalysisP
           endTime: project.metadata?.duration || 30,
         } as ClipRecord);
       triggerDownloadFile(
-        formatJsonFromClip(project, dummyClip, project.transcript),
+        formatJsonFromClip(project, dummyClip, effectiveTranscript),
         `${baseName}.json`,
         'application/json;charset=utf-8'
       );

@@ -7,6 +7,7 @@ import {defineConfig} from 'vite';
 export default defineConfig(() => {
   return {
     base: '/',
+    envPrefix: ['VITE_', 'GEMINI_'],
     build: {
       outDir: 'dist',
       assetsDir: 'assets',
