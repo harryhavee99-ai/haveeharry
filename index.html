@@ -27,6 +27,34 @@
     </div>
     <script>
       (function () {
+        function isBenignViteWsError(evOrReason) {
+          if (!evOrReason) return false;
+          var reason = evOrReason.reason || evOrReason.error || evOrReason;
+          var msg = String((reason && reason.message) || evOrReason.message || reason || '');
+          var stack = String((reason && reason.stack) || '');
+          var filename = String(evOrReason.filename || (evOrReason.target && evOrReason.target.src) || '');
+          var combined = (msg + '\n' + stack + '\n' + filename).toLowerCase();
+          return (
+            combined.indexOf('websocket closed without opened') !== -1 ||
+            combined.indexOf('failed to connect to websocket') !== -1 ||
+            (combined.indexOf('@vite/client') !== -1 &&
+              (combined.indexOf('websocket') !== -1 || combined.indexOf('hmr') !== -1))
+          );
+        }
+
+        window.addEventListener(
+          'unhandledrejection',
+          function (ev) {
+            if (isBenignViteWsError(ev)) {
+              ev.preventDefault();
+              if (typeof ev.stopImmediatePropagation === 'function') {
+                ev.stopImmediatePropagation();
+              }
+            }
+          },
+          true
+        );
+
         var timer = setTimeout(function () {
           if (window.__CLIPGENIUS_MOUNTED__) return;
           try {
@@ -42,23 +70,37 @@
           if (statusEl) statusEl.textContent = 'The studio took longer than expected to load (server may have just restarted).';
           if (btnEl) btnEl.style.display = 'inline-block';
         }, 7000);
-        window.addEventListener('error', function (ev) {
-          if (!window.__CLIPGENIUS_MOUNTED__ && ev && ev.target && ev.target.tagName === 'SCRIPT') {
-            clearTimeout(timer);
-            try {
-              var retries = Number(window.sessionStorage.getItem('clipgenius_boot_retry') || '0');
-              if (retries < 1) {
-                window.sessionStorage.setItem('clipgenius_boot_retry', String(retries + 1));
-                window.location.reload();
-                return;
+
+        window.addEventListener(
+          'error',
+          function (ev) {
+            if (isBenignViteWsError(ev)) {
+              ev.preventDefault();
+              if (typeof ev.stopImmediatePropagation === 'function') {
+                ev.stopImmediatePropagation();
               }
-            } catch (e) {}
-            var statusEl = document.getElementById('cg-boot-status');
-            var btnEl = document.getElementById('cg-boot-reload');
-            if (statusEl) statusEl.textContent = 'Module bundle refreshed on server. Click below to reload.';
-            if (btnEl) btnEl.style.display = 'inline-block';
-          }
-        }, true);
+              return;
+            }
+            if (!window.__CLIPGENIUS_MOUNTED__ && ev && ev.target && ev.target.tagName === 'SCRIPT') {
+              var src = String(ev.target.src || '');
+              if (src.indexOf('@vite/client') !== -1) return;
+              clearTimeout(timer);
+              try {
+                var retries = Number(window.sessionStorage.getItem('clipgenius_boot_retry') || '0');
+                if (retries < 1) {
+                  window.sessionStorage.setItem('clipgenius_boot_retry', String(retries + 1));
+                  window.location.reload();
+                  return;
+                }
+              } catch (e) {}
+              var statusEl = document.getElementById('cg-boot-status');
+              var btnEl = document.getElementById('cg-boot-reload');
+              if (statusEl) statusEl.textContent = 'Module bundle refreshed on server. Click below to reload.';
+              if (btnEl) btnEl.style.display = 'inline-block';
+            }
+          },
+          true
+        );
       })();
     </script>
     <script type="module" src="/src/main.tsx"></script>
