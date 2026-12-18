@@ -37,7 +37,14 @@ import type {
   ProjectRecord,
   TranscriptSegment,
 } from '../../shared/types.ts';
-import { CAPTION_FONTS, CAPTION_PRESETS, SUPPORTED_LANGUAGES } from '../../shared/presets.ts';
+import {
+  CAPTION_FONTS,
+  CAPTION_FONT_GROUPS,
+  CAPTION_PRESETS,
+  SUPPORTED_LANGUAGES,
+  getCanvasFontStack,
+} from '../../shared/presets.ts';
+import { rebuildSegmentWordsWeighted } from '../../shared/captionSync.ts';
 import { ClipPreviewPlayer } from '../components/ClipPreviewPlayer.tsx';
 import { api } from '../lib/api.ts';
 import { formatBytes, formatTimecode, isRtlText } from '../lib/format.ts';
@@ -116,48 +123,7 @@ const ANIMATION_OPTIONS: Array<{
 ];
 
 function rebuildWordTimings(seg: TranscriptSegment, nextText: string): TranscriptSegment {
-  const cleaned = nextText.replace(/\s+/g, ' ').trim();
-  const tokens = cleaned ? cleaned.split(' ') : [];
-  const totalDur = Math.max(0.2, seg.end - seg.start);
-  if (tokens.length === 0) {
-    return { ...seg, text: '', words: [] };
-  }
-
-  // Weight by syllables + punctuation pauses so edited words stay locked to voiceover cadence
-  const metrics = tokens.map((t, idx) => {
-    const cleanAlpha = t.replace(/[^a-zA-Z0-9\u0600-\u06FF\u0900-\u097F]/g, '');
-    const vowels = cleanAlpha.match(/[aeiouyAEIOUY]+/g);
-    const syl = vowels ? Math.max(1, vowels.length) : Math.max(1, Math.ceil(cleanAlpha.length / 3));
-    const speakW = Math.max(1.25, syl * 1.15 + cleanAlpha.length * 0.22);
-    let pauseW = 0;
-    if (idx < tokens.length - 1) {
-      if (/[.!?؟۔]+["')\]}]*$/.test(t)) pauseW = 1.65;
-      else if (/[,;:—–\-]+["')\]}]*$/.test(t)) pauseW = 1.05;
-    }
-    return { speakW, totalW: speakW + pauseW };
-  });
-
-  const sumW = metrics.reduce((a, b) => a + b.totalW, 0);
-  let cursor = seg.start;
-
-  return {
-    ...seg,
-    text: cleaned,
-    words: tokens.map((word, idx) => {
-      const m = metrics[idx];
-      const slotDur = (m.totalW / sumW) * totalDur;
-      const speakDur = idx === tokens.length - 1 ? slotDur : slotDur * (m.speakW / Math.max(0.1, m.totalW));
-      const start = Number(cursor.toFixed(3));
-      const end = Number(Math.min(seg.end, Math.max(start + 0.045, idx === tokens.length - 1 ? seg.end : cursor + speakDur)).toFixed(3));
-      cursor += slotDur;
-      return {
-        id: `${seg.id}_w${idx}`,
-        word,
-        start,
-        end,
-      };
-    }),
-  };
+  return rebuildSegmentWordsWeighted(seg, nextText);
 }
 
 function smartFormatAndSplitClientSegments(
@@ -319,15 +285,25 @@ export function CaptionStudioPage({
     Record<string, { word: string; start: number; end: number }>
   >({});
 
+  const [fontCategoryTab, setFontCategoryTab] = useState<string>('all');
+  const lastClipIdRef = React.useRef<string | null>(null);
+
   useEffect(() => {
-    if (sourceClip) {
+    if (!sourceClip) return;
+    const isClipSwitch = lastClipIdRef.current !== sourceClip.id;
+    lastClipIdRef.current = sourceClip.id;
+    if (isClipSwitch) {
       setStyle({ ...sourceClip.captionStyle });
       setEditedSegments(sourceClip.customSegments ?? null);
       setFramingOverride(null);
       setNewSegStartSec(0);
       setNewSegEndSec(Math.min(2.2, Math.max(0.5, sourceClip.duration)));
+    } else if (!hasLocalUnsavedEdits) {
+      setStyle({ ...sourceClip.captionStyle });
+      setEditedSegments(sourceClip.customSegments ?? null);
     }
-  }, [sourceClip?.id]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sourceClip?.id, sourceClip?.updatedAt]);
 
   useEffect(() => {
     if (project?.analysisConfig?.language) {
@@ -1911,23 +1887,27 @@ export function CaptionStudioPage({
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
                   <label className="block text-xs text-zinc-400 mb-1">
-                    Font Family ({CAPTION_FONTS.length} Studio Fonts)
+                    Font Family ({CAPTION_FONTS.length} Cartoon, Display &amp; Creator Fonts)
                   </label>
                   <select
                     value={style.fontFamily}
                     onChange={(e) => setStyle((s) => ({ ...s, fontFamily: e.target.value }))}
-                    style={{ fontFamily: `"${style.fontFamily}", sans-serif` }}
+                    style={{ fontFamily: getCanvasFontStack(style.fontFamily) }}
                     className="w-full h-9 px-2.5 rounded-lg bg-[#0C1510] border border-[#D4AF37]/18 text-xs text-white"
                   >
-                    {CAPTION_FONTS.map((f) => (
-                      <option
-                        key={f}
-                        value={f}
-                        style={{ fontFamily: `"${f}", sans-serif` }}
-                        className="bg-[#0C1510]"
-                      >
-                        {f}
-                      </option>
+                    {CAPTION_FONT_GROUPS.map((grp) => (
+                      <optgroup key={grp.id} label={grp.label} className="bg-[#09120D] text-[#F5C451]">
+                        {grp.fonts.map((f) => (
+                          <option
+                            key={f}
+                            value={f}
+                            style={{ fontFamily: getCanvasFontStack(f) }}
+                            className="bg-[#0C1510] text-white"
+                          >
+                            {f}
+                          </option>
+                        ))}
+                      </optgroup>
                     ))}
                   </select>
                 </div>
@@ -1973,25 +1953,55 @@ export function CaptionStudioPage({
                 </div>
               </div>
 
-              {/* Quick-Pick Updated Creator Fonts Bar */}
-              <div className="p-3 rounded-lg bg-[#0A130E] border border-[#D4AF37]/15">
-                <div className="flex items-center justify-between mb-2">
+              {/* Quick-Pick Updated Creator & Cartoon Fonts Bar */}
+              <div className="p-3 rounded-lg bg-[#0A130E] border border-[#D4AF37]/15 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[11px] font-semibold text-zinc-200">
-                    Quick-Pick Updated Creator &amp; Display Fonts
+                    Quick-Pick Cartoon, Kinetic &amp; Multi-Script Fonts
                   </span>
                   <span className="text-[10px] text-[#F5C451] font-mono">
                     Active: {style.fontFamily}
                   </span>
                 </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setFontCategoryTab('all')}
+                    className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
+                      fontCategoryTab === 'all'
+                        ? 'bg-[#059669] text-white'
+                        : 'bg-[#0C1510] text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    All ({CAPTION_FONTS.length})
+                  </button>
+                  {CAPTION_FONT_GROUPS.map((grp) => (
+                    <button
+                      key={grp.id}
+                      type="button"
+                      onClick={() => setFontCategoryTab(grp.id)}
+                      className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
+                        fontCategoryTab === grp.id
+                          ? 'bg-[#059669] text-white'
+                          : 'bg-[#0C1510] text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      {grp.label} ({grp.fonts.length})
+                    </button>
+                  ))}
+                </div>
                 <div className="flex flex-wrap gap-1.5">
-                  {CAPTION_FONTS.map((fontName) => {
+                  {(fontCategoryTab === 'all'
+                    ? CAPTION_FONTS
+                    : CAPTION_FONT_GROUPS.find((g) => g.id === fontCategoryTab)?.fonts || CAPTION_FONTS
+                  ).map((fontName) => {
                     const isSelected = style.fontFamily === fontName;
                     return (
                       <button
                         key={fontName}
                         type="button"
                         onClick={() => setStyle((s) => ({ ...s, fontFamily: fontName }))}
-                        style={{ fontFamily: `"${fontName}", sans-serif` }}
+                        style={{ fontFamily: getCanvasFontStack(fontName) }}
                         className={`px-2.5 py-1 rounded-md text-xs border transition-colors ${
                           isSelected
                             ? 'bg-[#059669]/25 border-[#D4AF37]/75 text-white font-semibold'

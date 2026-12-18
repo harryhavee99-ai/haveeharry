@@ -13,13 +13,17 @@ import {
   Download,
 } from 'lucide-react';
 import type { ClipRecord, NavPage, ProjectRecord } from '../../shared/types.ts';
-import { isAudioProject } from '../../shared/presets.ts';
+import { getCanvasFontStack, isAudioProject } from '../../shared/presets.ts';
 import {
-  formatJsonFromClip,
-  formatSrtFromSegments,
-  formatTxtFromSegments,
-  formatVttFromSegments,
-} from '../lib/browserFallback.ts';
+  formatAssCanonical,
+  formatJsonCanonical,
+  formatSrtCanonical,
+  formatTxtCanonical,
+  formatVttCanonical,
+  formatWordCase,
+  getActiveWordGroupAtTime,
+  getCanonicalCaptionStyle,
+} from '../../shared/captionSync.ts';
 import { formatDurationHuman, formatTimecode, formatTimestamp, isRtlText } from '../lib/format.ts';
 import { AiModelSelector } from '../components/AiModelSelector.tsx';
 
@@ -34,12 +38,27 @@ export function AnalysisPage({ project, onResumeOrStart, onNavigate }: AnalysisP
   const [searchQuery, setSearchQuery] = useState('');
   const [triggering, setTriggering] = useState(false);
   const [videoError, setVideoError] = useState(false);
+  const [mediaPlaying, setMediaPlaying] = useState(false);
   const [mediaCurrentTime, setMediaCurrentTime] = useState(0);
 
   React.useEffect(() => {
     setVideoError(false);
+    setMediaPlaying(false);
     setMediaCurrentTime(0);
   }, [project?.id, project?.sourceUrl]);
+
+  React.useEffect(() => {
+    if (!mediaPlaying) return;
+    let rafId = 0;
+    const tick = () => {
+      if (videoRef.current) {
+        setMediaCurrentTime(videoRef.current.currentTime);
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [mediaPlaying]);
 
   const effectiveTranscript = useMemo(() => {
     if (!project) return [];
@@ -77,6 +96,15 @@ export function AnalysisPage({ project, onResumeOrStart, onNavigate }: AnalysisP
     );
   }, [project, effectiveTranscript, searchQuery]);
 
+  const canonicalClip = useMemo(
+    () => (project ? project.clips.find((c) => c.isFullVideoCaption) || project.clips[0] || null : null),
+    [project]
+  );
+  const canonicalStyle = useMemo(
+    () => getCanonicalCaptionStyle(project, canonicalClip),
+    [project, canonicalClip]
+  );
+
   if (!project) {
     return (
       <div className="p-12 rounded-2xl studio-panel text-center">
@@ -100,10 +128,18 @@ export function AnalysisPage({ project, onResumeOrStart, onNavigate }: AnalysisP
       Math.max(1, project.pipelineStages.length)
   );
 
+  const activeCaptionGroup = getActiveWordGroupAtTime(
+    effectiveTranscript,
+    canonicalStyle,
+    0,
+    Math.max(0, mediaCurrentTime)
+  );
   const activeCaptionSegment =
+    activeCaptionGroup?.segment ||
     effectiveTranscript.find(
       (s) => mediaCurrentTime >= s.start - 0.05 && mediaCurrentTime <= s.end + 0.1
-    ) || null;
+    ) ||
+    null;
 
   const jumpToTime = (sec: number) => {
     if (videoRef.current && !videoError) {
@@ -129,29 +165,76 @@ export function AnalysisPage({ project, onResumeOrStart, onNavigate }: AnalysisP
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const handleDownloadSubtitle = (format: 'srt' | 'vtt' | 'txt' | 'json') => {
+  const handleDownloadSubtitle = (format: 'srt' | 'vtt' | 'txt' | 'json' | 'ass') => {
     if (effectiveTranscript.length === 0) return;
     const baseName = (project.name || 'captions').replace(/[^a-zA-Z0-9-_]/g, '_') || 'captions';
+    const dummyClip: ClipRecord =
+      canonicalClip ||
+      ({
+        id: project.id,
+        projectId: project.id,
+        title: project.name,
+        startTime: 0,
+        endTime: project.metadata?.duration || 30,
+        captionStyle: canonicalStyle,
+        framing: { aspectRatio: project.analysisConfig.aspectRatio },
+      } as ClipRecord);
+
     if (format === 'srt') {
-      triggerDownloadFile(formatSrtFromSegments(effectiveTranscript, 0), `${baseName}.srt`, 'text/plain;charset=utf-8');
-    } else if (format === 'vtt') {
-      triggerDownloadFile(formatVttFromSegments(effectiveTranscript, 0), `${baseName}.vtt`, 'text/vtt;charset=utf-8');
-    } else if (format === 'txt') {
-      triggerDownloadFile(formatTxtFromSegments(effectiveTranscript, 0, true), `${baseName}.txt`, 'text/plain;charset=utf-8');
-    } else if (format === 'json') {
-      const dummyClip: ClipRecord =
-        project.clips[0] ||
-        ({
-          id: project.id,
-          projectId: project.id,
-          title: project.name,
-          startTime: 0,
-          endTime: project.metadata?.duration || 30,
-        } as ClipRecord);
       triggerDownloadFile(
-        formatJsonFromClip(project, dummyClip, effectiveTranscript),
+        formatSrtCanonical({
+          project,
+          clip: dummyClip,
+          segments: effectiveTranscript,
+          style: canonicalStyle,
+        }),
+        `${baseName}.srt`,
+        'text/plain;charset=utf-8'
+      );
+    } else if (format === 'vtt') {
+      triggerDownloadFile(
+        formatVttCanonical({
+          project,
+          clip: dummyClip,
+          segments: effectiveTranscript,
+          style: canonicalStyle,
+        }),
+        `${baseName}.vtt`,
+        'text/vtt;charset=utf-8'
+      );
+    } else if (format === 'txt') {
+      triggerDownloadFile(
+        formatTxtCanonical({
+          project,
+          clip: dummyClip,
+          segments: effectiveTranscript,
+          style: canonicalStyle,
+          includeTimestamps: true,
+        }),
+        `${baseName}.txt`,
+        'text/plain;charset=utf-8'
+      );
+    } else if (format === 'json') {
+      triggerDownloadFile(
+        formatJsonCanonical({
+          project,
+          clip: dummyClip,
+          segments: effectiveTranscript,
+          style: canonicalStyle,
+        }),
         `${baseName}.json`,
         'application/json;charset=utf-8'
+      );
+    } else if (format === 'ass') {
+      triggerDownloadFile(
+        formatAssCanonical({
+          project,
+          clip: dummyClip,
+          segments: effectiveTranscript,
+          style: canonicalStyle,
+        }),
+        `${baseName}.ass`,
+        'text/plain;charset=utf-8'
       );
     }
   };
@@ -344,29 +427,57 @@ export function AnalysisPage({ project, onResumeOrStart, onNavigate }: AnalysisP
 
                   {/* Live Synchronized Subtitle Teleprompter Overlay for Audio */}
                   <div className="min-h-[76px] rounded-xl bg-[#040A07]/95 border border-[#D4AF37]/35 px-4 py-3 flex flex-col items-center justify-center text-center">
-                    {activeCaptionSegment ? (
+                    {activeCaptionGroup ? (
                       <p
-                        dir={isRtlText(activeCaptionSegment.text) ? 'rtl' : 'ltr'}
-                        className="font-display text-base font-bold text-white leading-snug"
+                        dir={isRtlText(activeCaptionGroup.group.map((w) => w.word).join(' ')) ? 'rtl' : 'ltr'}
+                        style={{
+                          fontFamily: getCanvasFontStack(
+                            canonicalStyle.fontFamily,
+                            activeCaptionGroup.group.map((w) => w.word).join(' ')
+                          ),
+                          fontWeight: canonicalStyle.fontWeight,
+                          fontStyle: canonicalStyle.italic ? 'italic' : 'normal',
+                          backgroundColor:
+                            canonicalStyle.backgroundOpacity > 0.04
+                              ? canonicalStyle.backgroundColor
+                              : undefined,
+                          WebkitTextStroke:
+                            canonicalStyle.strokeWidth > 0
+                              ? `${Math.min(2, canonicalStyle.strokeWidth * 0.4)}px ${canonicalStyle.strokeColor}`
+                              : undefined,
+                        }}
+                        className="text-base px-3 py-1 rounded-lg leading-snug inline-block"
                       >
-                        {activeCaptionSegment.words && activeCaptionSegment.words.length > 0
-                          ? activeCaptionSegment.words.map((w) => {
-                              const isWordActive =
-                                mediaCurrentTime >= w.start - 0.04 && mediaCurrentTime <= w.end + 0.08;
-                              return (
-                                <span
-                                  key={w.id}
-                                  className={`inline-block mx-0.5 px-1 rounded ${
-                                    isWordActive
-                                      ? 'bg-[#F5C451] text-[#050A07] font-extrabold'
-                                      : 'text-white'
-                                  }`}
-                                >
-                                  {w.word}
-                                </span>
-                              );
-                            })
-                          : activeCaptionSegment.text}
+                        {activeCaptionGroup.group.map((w, idx) => {
+                          const isWordActive =
+                            canonicalStyle.wordLevelHighlight && idx === activeCaptionGroup.activeIdx;
+                          const label = formatWordCase(w.word, canonicalStyle);
+                          const needBreak =
+                            idx > 0 && idx % Math.max(1, canonicalStyle.wordsPerLine || 4) === 0;
+                          return (
+                            <React.Fragment key={w.id || idx}>
+                              {needBreak && <br />}
+                              <span
+                                style={{
+                                  color: isWordActive
+                                    ? canonicalStyle.highlightColor
+                                    : canonicalStyle.textColor,
+                                  backgroundColor:
+                                    isWordActive && (canonicalStyle.activeWordBgOpacity ?? 0) > 0.05
+                                      ? canonicalStyle.activeWordBgColor
+                                      : isWordActive
+                                        ? 'rgba(245, 196, 81, 0.16)'
+                                        : 'transparent',
+                                }}
+                                className={`inline-block mx-0.5 px-1 rounded ${
+                                  isWordActive ? 'font-extrabold scale-105' : ''
+                                }`}
+                              >
+                                {label}
+                              </span>
+                            </React.Fragment>
+                          );
+                        })}
                       </p>
                     ) : project.status === 'analyzing' ? (
                       <span className="inline-flex items-center gap-2 text-xs text-[#F5C451]">
@@ -387,6 +498,9 @@ export function AnalysisPage({ project, onResumeOrStart, onNavigate }: AnalysisP
                     src={project.audioUrl || project.sourceUrl}
                     controls
                     preload="metadata"
+                    onPlay={() => setMediaPlaying(true)}
+                    onPause={() => setMediaPlaying(false)}
+                    onEnded={() => setMediaPlaying(false)}
                     onTimeUpdate={(e) => setMediaCurrentTime(e.currentTarget.currentTime)}
                     className="w-full h-10"
                   />
@@ -402,35 +516,66 @@ export function AnalysisPage({ project, onResumeOrStart, onNavigate }: AnalysisP
                         controls
                         playsInline
                         preload="metadata"
+                        onPlay={() => setMediaPlaying(true)}
+                        onPause={() => setMediaPlaying(false)}
+                        onEnded={() => setMediaPlaying(false)}
                         onTimeUpdate={(e) => setMediaCurrentTime(e.currentTarget.currentTime)}
                         onError={() => setVideoError(true)}
                         className="w-full h-full object-contain"
                       />
-                      {activeCaptionSegment && (
+                      {activeCaptionGroup && (
                         <div className="pointer-events-none absolute inset-x-4 bottom-12 z-20 flex justify-center">
                           <div
-                            dir={isRtlText(activeCaptionSegment.text) ? 'rtl' : 'ltr'}
-                            className="px-4 py-2 rounded-xl bg-black/85 border border-[#D4AF37]/50 text-center shadow-2xl max-w-[92%]"
+                            dir={isRtlText(activeCaptionGroup.group.map((w) => w.word).join(' ')) ? 'rtl' : 'ltr'}
+                            style={{
+                              fontFamily: getCanvasFontStack(
+                                canonicalStyle.fontFamily,
+                                activeCaptionGroup.group.map((w) => w.word).join(' ')
+                              ),
+                              fontWeight: canonicalStyle.fontWeight,
+                              fontStyle: canonicalStyle.italic ? 'italic' : 'normal',
+                              backgroundColor:
+                                canonicalStyle.backgroundOpacity > 0.04
+                                  ? canonicalStyle.backgroundColor
+                                  : 'rgba(5, 10, 7, 0.78)',
+                              WebkitTextStroke:
+                                canonicalStyle.strokeWidth > 0
+                                  ? `${Math.min(2, canonicalStyle.strokeWidth * 0.35)}px ${canonicalStyle.strokeColor}`
+                                  : undefined,
+                            }}
+                            className="px-4 py-2 rounded-xl border border-[#D4AF37]/40 text-center shadow-2xl max-w-[92%]"
                           >
-                            <p className="font-display text-sm sm:text-base font-bold text-white leading-snug">
-                              {activeCaptionSegment.words && activeCaptionSegment.words.length > 0
-                                ? activeCaptionSegment.words.map((w) => {
-                                    const isWordActive =
-                                      mediaCurrentTime >= w.start - 0.04 && mediaCurrentTime <= w.end + 0.08;
-                                    return (
-                                      <span
-                                        key={w.id}
-                                        className={`inline-block mx-0.5 px-1 rounded ${
-                                          isWordActive
-                                            ? 'bg-[#F5C451] text-[#050A07] font-extrabold'
-                                            : 'text-white'
-                                        }`}
-                                      >
-                                        {w.word}
-                                      </span>
-                                    );
-                                  })
-                                : activeCaptionSegment.text}
+                            <p className="text-sm sm:text-base leading-snug">
+                              {activeCaptionGroup.group.map((w, idx) => {
+                                const isWordActive =
+                                  canonicalStyle.wordLevelHighlight && idx === activeCaptionGroup.activeIdx;
+                                const label = formatWordCase(w.word, canonicalStyle);
+                                const needBreak =
+                                  idx > 0 && idx % Math.max(1, canonicalStyle.wordsPerLine || 4) === 0;
+                                return (
+                                  <React.Fragment key={w.id || idx}>
+                                    {needBreak && <br />}
+                                    <span
+                                      style={{
+                                        color: isWordActive
+                                          ? canonicalStyle.highlightColor
+                                          : canonicalStyle.textColor,
+                                        backgroundColor:
+                                          isWordActive && (canonicalStyle.activeWordBgOpacity ?? 0) > 0.05
+                                            ? canonicalStyle.activeWordBgColor
+                                            : isWordActive
+                                              ? 'rgba(245, 196, 81, 0.18)'
+                                              : 'transparent',
+                                      }}
+                                      className={`inline-block mx-0.5 px-1 rounded ${
+                                        isWordActive ? 'font-extrabold scale-105' : ''
+                                      }`}
+                                    >
+                                      {label}
+                                    </span>
+                                  </React.Fragment>
+                                );
+                              })}
                             </p>
                           </div>
                         </div>
@@ -465,12 +610,12 @@ export function AnalysisPage({ project, onResumeOrStart, onNavigate }: AnalysisP
                   Timestamped Speech Transcript
                 </h2>
                 <p className="text-xs text-zinc-400 tabular-nums">
-                  {project.transcript.length} segments · Click any line to seek playback
+                  {effectiveTranscript.length} segments · Click any line to seek playback
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                {project.transcript.length > 0 &&
-                  (['srt', 'vtt', 'txt', 'json'] as const).map((fmt) => (
+                {effectiveTranscript.length > 0 &&
+                  (['srt', 'vtt', 'txt', 'json', 'ass'] as const).map((fmt) => (
                     <button
                       key={fmt}
                       type="button"

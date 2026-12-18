@@ -157,6 +157,13 @@ export const SUPPORTED_LANGUAGES = [
 ] as const;
 
 export const CAPTION_FONTS = [
+  'Fredoka',
+  'Luckiest Guy',
+  'Bangers',
+  'Lilita One',
+  'Baloo 2',
+  'Titan One',
+  'Righteous',
   'Plus Jakarta Sans',
   'Montserrat',
   'Poppins',
@@ -168,11 +175,10 @@ export const CAPTION_FONTS = [
   'Space Grotesk',
   'Sora',
   'Rubik',
-  'Bangers',
-  'Righteous',
+  'Inter',
+  'DM Sans',
   'Playfair Display',
   'Cinzel',
-  'DM Sans',
   'JetBrains Mono',
   'DejaVu Sans',
   'Liberation Sans',
@@ -181,7 +187,59 @@ export const CAPTION_FONTS = [
   'Noto Sans',
   'Noto Nastaliq Urdu',
   'Noto Sans Arabic',
+  'Noto Sans Devanagari',
 ] as const;
+
+export const CAPTION_FONT_GROUPS: ReadonlyArray<{
+  id: string;
+  label: string;
+  fonts: readonly string[];
+}> = [
+  {
+    id: 'cartoon',
+    label: 'Cartoon & Display',
+    fonts: ['Fredoka', 'Luckiest Guy', 'Bangers', 'Lilita One', 'Baloo 2', 'Titan One', 'Righteous'],
+  },
+  {
+    id: 'kinetic',
+    label: 'Bold Kinetic',
+    fonts: ['Montserrat', 'Bebas Neue', 'Anton', 'Oswald', 'Plus Jakarta Sans', 'Poppins', 'Rubik', 'Outfit', 'Syne'],
+  },
+  {
+    id: 'clean',
+    label: 'Clean Readability',
+    fonts: ['Inter', 'DM Sans', 'Space Grotesk', 'Sora', 'Playfair Display', 'Cinzel', 'JetBrains Mono', 'DejaVu Sans', 'Liberation Sans', 'Liberation Sans Narrow', 'Liberation Serif', 'Noto Sans'],
+  },
+  {
+    id: 'scripts',
+    label: 'Urdu / Arabic / Hindi Scripts',
+    fonts: ['Noto Nastaliq Urdu', 'Noto Sans Arabic', 'Noto Sans Devanagari'],
+  },
+];
+
+export function isRtlScriptText(text: string): boolean {
+  return /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF\u0590-\u05FF]/.test(
+    text
+  );
+}
+
+export function hasDevanagariScriptText(text: string): boolean {
+  return /[\u0900-\u097F]/.test(text);
+}
+
+export function getCanvasFontStack(fontFamily?: string, sampleText = ''): string {
+  const primary = (fontFamily || 'Plus Jakarta Sans').replace(/"/g, '').trim() || 'Plus Jakarta Sans';
+  if (isRtlScriptText(sampleText)) {
+    const urduOrArabic = primary.toLowerCase().includes('urdu')
+      ? '"Noto Nastaliq Urdu", "Noto Sans Arabic"'
+      : '"Noto Sans Arabic", "Noto Nastaliq Urdu"';
+    return `"${primary}", ${urduOrArabic}, "Noto Sans", system-ui, sans-serif`;
+  }
+  if (hasDevanagariScriptText(sampleText)) {
+    return `"${primary}", "Noto Sans Devanagari", "Noto Sans", system-ui, sans-serif`;
+  }
+  return `"${primary}", "Plus Jakarta Sans", "Noto Sans Arabic", "Noto Nastaliq Urdu", "Noto Sans Devanagari", system-ui, -apple-system, sans-serif`;
+}
 
 export const CAPTION_PRESETS: CaptionPreset[] = [
   {
@@ -715,6 +773,109 @@ export const CAPTION_PRESETS: CaptionPreset[] = [
       activeWordBgColor: '#F5C451',
       activeWordBgOpacity: 0.96,
       wordLeadInMs: 40,
+    },
+  },
+  {
+    id: 'cartoon-pop',
+    name: 'Cartoon Pop (Fredoka)',
+    description: 'Chunky rounded Fredoka cartoon lettering with juicy yellow pop highlights and crisp outline.',
+    config: {
+      presetId: 'cartoon-pop',
+      enabled: true,
+      fontFamily: 'Fredoka',
+      fontSize: 42,
+      fontWeight: 700,
+      textColor: '#FFFFFF',
+      highlightColor: '#FDE047',
+      backgroundColor: '#000000',
+      backgroundOpacity: 0,
+      strokeColor: '#09090B',
+      strokeWidth: 4.5,
+      shadow: true,
+      shadowColor: '#000000',
+      shadowBlur: 12,
+      position: 'bottom',
+      verticalOffset: 78,
+      alignment: 'center',
+      lineSpacing: 1.15,
+      animation: 'bounce',
+      wordsPerLine: 3,
+      maxLines: 2,
+      timingOffsetMs: 0,
+      uppercase: false,
+      wordLevelHighlight: true,
+      animationSpeed: 1.15,
+      waveAmplitude: 8,
+      activeWordScale: 1.14,
+      wordLeadInMs: 35,
+    },
+  },
+  {
+    id: 'comic-bang',
+    name: 'Comic Bang (Luckiest Guy)',
+    description: 'Bold comic-book headline lettering with emerald pill box and arcade energy.',
+    config: {
+      presetId: 'comic-bang',
+      enabled: true,
+      fontFamily: 'Luckiest Guy',
+      fontSize: 40,
+      fontWeight: 700,
+      textColor: '#FFFBEB',
+      highlightColor: '#050A07',
+      backgroundColor: '#000000',
+      backgroundOpacity: 0,
+      strokeColor: '#000000',
+      strokeWidth: 4.5,
+      shadow: true,
+      shadowColor: '#000000',
+      shadowBlur: 10,
+      position: 'bottom',
+      verticalOffset: 77,
+      alignment: 'center',
+      lineSpacing: 1.14,
+      animation: 'pop',
+      wordsPerLine: 3,
+      maxLines: 2,
+      timingOffsetMs: 0,
+      uppercase: true,
+      wordLevelHighlight: true,
+      activeWordScale: 1.15,
+      activeWordBgColor: '#FACC15',
+      activeWordBgOpacity: 0.96,
+      wordLeadInMs: 35,
+    },
+  },
+  {
+    id: 'sticker-wave',
+    name: 'Cartoon Sticker (Lilita One)',
+    description: 'Playful Lilita One display captions with waving rhythm and cyan-gold creator contrast.',
+    config: {
+      presetId: 'sticker-wave',
+      enabled: true,
+      fontFamily: 'Lilita One',
+      fontSize: 41,
+      fontWeight: 700,
+      textColor: '#FFFFFF',
+      highlightColor: '#38BDF8',
+      backgroundColor: '#090D16',
+      backgroundOpacity: 0.52,
+      strokeColor: '#000000',
+      strokeWidth: 4,
+      shadow: true,
+      position: 'bottom',
+      verticalOffset: 80,
+      alignment: 'center',
+      lineSpacing: 1.18,
+      animation: 'wave',
+      wordsPerLine: 4,
+      maxLines: 2,
+      timingOffsetMs: 0,
+      uppercase: false,
+      wordLevelHighlight: true,
+      animationSpeed: 1.15,
+      waveAmplitude: 8,
+      activeWordScale: 1.12,
+      wordLeadInMs: 35,
     },
   },
 ];

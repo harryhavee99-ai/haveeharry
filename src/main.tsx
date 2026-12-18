@@ -17,7 +17,8 @@ try {
 }
 
 // Safely ignore benign Vite dev-server WebSocket connection errors in hosted previews
-// (e.g., "WebSocket closed without opened" from @vite/client) without masking real app errors.
+// (e.g., "@vite/client" + "WebSocket closed without opened" / "[vite] failed to connect to websocket")
+// without masking real transcription, API, auth, memory, media, or React errors.
 function isBenignViteWebSocketError(eventOrReason: unknown): boolean {
   if (!eventOrReason) return false;
   const obj =
@@ -30,17 +31,44 @@ function isBenignViteWebSocketError(eventOrReason: unknown): boolean {
 
   const message = String(
     innerObj?.message ?? obj?.message ?? (typeof inner === 'string' ? inner : '')
-  );
+  ).trim();
   const stack = String(innerObj?.stack ?? obj?.stack ?? '');
   const filename = String(obj?.filename ?? innerObj?.filename ?? '');
-  const combined = `${message}\n${stack}\n${filename}`.toLowerCase();
 
-  return (
-    combined.includes('websocket closed without opened') ||
-    combined.includes('failed to connect to websocket') ||
-    (combined.includes('@vite/client') &&
-      (combined.includes('websocket') || combined.includes('hmr')))
-  );
+  const msgLower = message.toLowerCase();
+  const sourceLower = `${stack}\n${filename}`.toLowerCase();
+  const combinedLower = `${msgLower}\n${sourceLower}`;
+
+  // Never swallow real application, transcription, API, auth, memory, or media errors
+  if (
+    combinedLower.includes('transcription') ||
+    combinedLower.includes('not_found') ||
+    combinedLower.includes('unauthenticated') ||
+    combinedLower.includes('api key') ||
+    combinedLower.includes('gemini') ||
+    combinedLower.includes('memory') ||
+    combinedLower.includes('quota') ||
+    combinedLower.includes('mediarecorder') ||
+    combinedLower.includes('audiocontext') ||
+    combinedLower.includes('ffmpeg') ||
+    combinedLower.includes('/api/')
+  ) {
+    return false;
+  }
+
+  const isFromViteClient =
+    sourceLower.includes('@vite/client') || msgLower.includes('[vite]');
+
+  if (msgLower.includes('[vite] failed to connect to websocket')) {
+    return true;
+  }
+  if (msgLower.includes('websocket closed without opened')) {
+    if (sourceLower.trim().length > 0) {
+      return isFromViteClient;
+    }
+    return true;
+  }
+  return isFromViteClient && msgLower.includes('failed to connect to websocket');
 }
 
 window.addEventListener('unhandledrejection', (event: PromiseRejectionEvent) => {

@@ -7,6 +7,7 @@ import {
   RotateCcw,
   Move,
   Maximize2,
+  Minimize2,
   Maximize,
   Eye,
   Film,
@@ -23,6 +24,12 @@ import {
   Clock,
   Sliders,
   Music,
+  ZoomIn,
+  ZoomOut,
+  Magnet,
+  Scissors,
+  Merge,
+  Trash2,
 } from 'lucide-react';
 import type {
   AspectRatio,
@@ -30,9 +37,17 @@ import type {
   MusicTrack,
   ProjectRecord,
   TranscriptSegment,
-  WordTiming,
 } from '../../shared/types.ts';
-import { isAudioProject } from '../../shared/presets.ts';
+import { getCanvasFontStack, isAudioProject } from '../../shared/presets.ts';
+import {
+  clampSegmentWords,
+  getActiveWordGroupAtTime,
+  getCanonicalClipSegments,
+  mergeSegmentWithNext,
+  nudgeSegments,
+  rebuildSegmentWordsWeighted,
+  splitSegmentAtTime,
+} from '../../shared/captionSync.ts';
 import { api } from '../lib/api.ts';
 import {
   buildCssFilterFromGrading,
@@ -73,42 +88,6 @@ const REVIEW_ASPECT_OPTIONS: Array<{ id: AspectRatio; label: string; short: stri
   { id: '4:5', label: '4:5 Portrait', short: '4:5' },
 ];
 
-function rebuildSegmentWordsProportional(seg: TranscriptSegment, newText?: string): TranscriptSegment {
-  const cleanText = (newText !== undefined ? newText : seg.text).trim();
-  const tokens = cleanText.split(/\s+/).filter(Boolean);
-  const start = Number(seg.start.toFixed(3));
-  const end = Number(Math.max(start + 0.18, seg.end).toFixed(3));
-  if (tokens.length === 0) {
-    return { ...seg, start, end, text: '', words: [] };
-  }
-  const dur = Math.max(0.18, end - start);
-  const weights = tokens.map((tok) => {
-    const pBonus = /[.!?؟۔]$/.test(tok) ? 0.55 : /[,;:—–\-]$/.test(tok) ? 0.28 : 0;
-    return Math.max(0.75, Math.min(3.0, tok.length * 0.22 + 0.5 + pBonus));
-  });
-  const totalW = weights.reduce((a, b) => a + b, 0);
-  let cursor = start;
-  const words: WordTiming[] = tokens.map((tok, i) => {
-    const slot = (weights[i] / totalW) * dur;
-    const wStart = Number(cursor.toFixed(3));
-    const wEnd = Number((i === tokens.length - 1 ? end : Math.min(end, cursor + slot)).toFixed(3));
-    cursor += slot;
-    return {
-      id: seg.words[i]?.id || `${seg.id}_w${i}`,
-      word: tok,
-      start: wStart,
-      end: Math.max(wStart + 0.04, wEnd),
-    };
-  });
-  return {
-    ...seg,
-    start,
-    end,
-    text: cleanText,
-    words,
-  };
-}
-
 export function ClipPreviewPlayer({
   project,
   clip,
@@ -132,6 +111,7 @@ export function ClipPreviewPlayer({
   const bgVideoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const timelineScrollRef = useRef<HTMLDivElement | null>(null);
   const waveformTrackRef = useRef<HTMLDivElement | null>(null);
   const wordLaneRef = useRef<HTMLDivElement | null>(null);
 
@@ -165,6 +145,9 @@ export function ClipPreviewPlayer({
   const [resyncingLive, setResyncingLive] = useState(false);
   const [showLiveSyncDock, setShowLiveSyncDock] = useState<boolean>(true);
   const [showTeleprompterView, setShowTeleprompterView] = useState<boolean>(true);
+  const [timelineZoom, setTimelineZoom] = useState<number>(1);
+  const [timelineExpanded, setTimelineExpanded] = useState<boolean>(false);
+  const [snapEnabled, setSnapEnabled] = useState<boolean>(true);
   const isAudioMode = isAudioProject(project);
   const [timelineDragState, setTimelineDragState] = useState<{
     segId: string;
@@ -441,7 +424,7 @@ export function ClipPreviewPlayer({
     }
   }, [isMuted, clip.audioMix.originalVolume, clip.audioMix.musicVolume, clip.audioMix.autoDucking]);
 
-  const togglePlay = async () => {
+  const togglePlay = useCallback(async () => {
     const vid = videoRef.current;
     if (!vid) return;
     if (vid.paused) {
@@ -468,7 +451,7 @@ export function ClipPreviewPlayer({
       audioRef.current?.pause();
       setIsPlaying(false);
     }
-  };
+  }, [showingRendered, clip.startTime, clip.endTime, activeMusicTrack, relTime]);
 
   const handleRestart = () => {
     const vid = videoRef.current;
@@ -503,70 +486,17 @@ export function ClipPreviewPlayer({
     onTimeUpdate?.(r);
   };
 
-  // Segments belonging to this clip (identical to server/renderer.ts -> getClipSegments)
-  const clipSegments: TranscriptSegment[] = useMemo(() => {
-    if (clip.customSegments && clip.customSegments.length > 0) {
-      return clip.customSegments;
-    }
-    const overlapping = (project.transcript || []).filter(
-      (s) => s.end > clip.startTime && s.start < clip.endTime
-    );
-    if (overlapping.length > 0) return overlapping;
-    if (project.transcript && project.transcript.length > 0) {
-      const clipDur = Math.max(1, clip.endTime - clip.startTime);
-      const firstSeg = project.transcript[0];
-      const lastSeg = project.transcript[project.transcript.length - 1];
-      const totalSpan = Math.max(1, lastSeg.end - firstSeg.start);
-      return project.transcript.map((seg) => {
-        const relStart = clip.startTime + ((seg.start - firstSeg.start) / totalSpan) * clipDur;
-        const relEnd = clip.startTime + ((seg.end - firstSeg.start) / totalSpan) * clipDur;
-        return {
-          ...seg,
-          start: Number(relStart.toFixed(3)),
-          end: Number(Math.max(relStart + 0.25, relEnd).toFixed(3)),
-        };
-      });
-    }
-    return [];
-  }, [clip.customSegments, project.transcript, clip.startTime, clip.endTime]);
+  // Canonical segments belonging to this clip (1:1 Single Source of Truth across preview, subtitle export & burn-in)
+  const clipSegments: TranscriptSegment[] = useMemo(
+    () => getCanonicalClipSegments(project, clip),
+    [project, clip]
+  );
 
-  // Compute active caption chunk + active word for live synchronized preview (60fps audio-locked, 1:1 with ASS export)
-  const activeCaptionGroup = useMemo(() => {
-    const cs = clip.captionStyle;
-    if (!cs.enabled) return null;
-    const leadInSec = (cs.wordLeadInMs ?? 35) / 1000;
-    const offsetSec = (cs.timingOffsetMs || 0) / 1000 - leadInSec;
-    const absTime = clip.startTime + relTime - offsetSec;
-    const wordsPerLine = Math.max(1, Math.min(12, cs.wordsPerLine || 4));
-    const wordsPerGroup = Math.max(1, Math.min(18, wordsPerLine * cs.maxLines));
-
-    for (const seg of clipSegments) {
-      if (absTime < seg.start - 0.04 || absTime > seg.end + 0.06) continue;
-      const words: WordTiming[] = seg.words.length
-        ? seg.words
-        : [{ id: seg.id, word: seg.text, start: seg.start, end: seg.end }];
-
-      for (let i = 0; i < words.length; i += wordsPerGroup) {
-        const group = words.slice(i, i + wordsPerGroup);
-        if (group.length === 0) continue;
-        const gStart = group[0].start;
-        const gEnd = group[group.length - 1].end;
-        const nextGroupStart = i + wordsPerGroup < words.length ? words[i + wordsPerGroup].start : gEnd + 0.06;
-        if (absTime >= gStart - 0.04 && absTime <= Math.max(gEnd + 0.04, nextGroupStart)) {
-          let activeIdx = 0;
-          for (let wIdx = 0; wIdx < group.length; wIdx++) {
-            if (absTime >= group[wIdx].start - 0.01) {
-              activeIdx = wIdx;
-            } else {
-              break;
-            }
-          }
-          return { group, activeIdx, speaker: seg.speaker, segmentId: seg.id, segment: seg };
-        }
-      }
-    }
-    return null;
-  }, [clip.captionStyle, clip.startTime, clipSegments, relTime]);
+  // Compute active caption chunk + active word for live synchronized preview (60fps audio-locked, 1:1 with ASS & Canvas export)
+  const activeCaptionGroup = useMemo(
+    () => getActiveWordGroupAtTime(clipSegments, clip.captionStyle, clip.startTime, relTime),
+    [clip.captionStyle, clip.startTime, clipSegments, relTime]
+  );
 
   // Currently focused caption segment for live adjustment (either active under playhead or explicitly clicked)
   const focusedSyncSegment = useMemo(() => {
@@ -726,36 +656,56 @@ export function ClipPreviewPlayer({
   const handleLiveNudgeTiming = useCallback(
     (deltaMs: number) => {
       if (!onSegmentsChange || clipSegments.length === 0) return;
-      const deltaSec = deltaMs / 1000;
       const anchorSeg = focusedSyncSegment ?? clipSegments[0];
       commitSegmentsUpdate((list) =>
-        list.map((seg) => {
-          const shouldShift =
-            shiftScope === 'all' ||
-            (shiftScope === 'active' && seg.id === anchorSeg.id) ||
-            (shiftScope === 'ripple' && seg.start >= anchorSeg.start - 0.02);
-          if (!shouldShift) return seg;
-          const dur = Math.max(0.18, seg.end - seg.start);
-          const nextStart = Number(
-            Math.max(clip.startTime, Math.min(clip.endTime - 0.18, seg.start + deltaSec)).toFixed(3)
-          );
-          const nextEnd = Number(Math.min(clip.endTime, Math.max(nextStart + 0.18, nextStart + dur)).toFixed(3));
-          const actualDelta = nextStart - seg.start;
-          return {
-            ...seg,
-            start: nextStart,
-            end: nextEnd,
-            words: seg.words.map((w) => ({
-              ...w,
-              start: Number(Math.max(nextStart, w.start + actualDelta).toFixed(3)),
-              end: Number(Math.min(nextEnd, Math.max(nextStart + 0.04, w.end + actualDelta)).toFixed(3)),
-            })),
-          };
+        nudgeSegments(list, clip.startTime, clip.endTime, {
+          deltaMs,
+          scope: shiftScope,
+          targetSegId: anchorSeg.id,
         })
       );
     },
     [onSegmentsChange, clipSegments, focusedSyncSegment, shiftScope, clip.startTime, clip.endTime, commitSegmentsUpdate]
   );
+
+  // Split active or playhead-hovered caption line cleanly into two synced blocks
+  const handleSplitAtPlayhead = useCallback(() => {
+    const targetSeg = activeCaptionGroup?.segment || focusedSyncSegment;
+    if (!onSegmentsChange || !targetSeg) return;
+    const playheadAbs = Number((clip.startTime + relTime).toFixed(3));
+    const effectiveSplit =
+      playheadAbs > targetSeg.start + 0.14 && playheadAbs < targetSeg.end - 0.14
+        ? playheadAbs
+        : (targetSeg.start + targetSeg.end) / 2;
+    let createdId: string | null = null;
+    commitSegmentsUpdate((list) => {
+      const res = splitSegmentAtTime(list, targetSeg.id, effectiveSplit);
+      createdId = res.createdSegId;
+      return res.nextSegments;
+    });
+    if (createdId) {
+      setSelectedSyncSegId(createdId);
+    }
+  }, [activeCaptionGroup, focusedSyncSegment, onSegmentsChange, clip.startTime, relTime, commitSegmentsUpdate]);
+
+  // Merge focused caption line with the immediately following line
+  const handleMergeWithNext = useCallback(() => {
+    if (!onSegmentsChange || !focusedSyncSegment) return;
+    const targetId = focusedSyncSegment.id;
+    commitSegmentsUpdate((list) => mergeSegmentWithNext(list, targetId));
+    setSelectedSyncSegId(targetId);
+  }, [onSegmentsChange, focusedSyncSegment, commitSegmentsUpdate]);
+
+  // Delete focused caption line from clip timeline
+  const handleDeleteFocusedLine = useCallback(() => {
+    if (!onSegmentsChange || !focusedSyncSegment || clipSegments.length === 0) return;
+    const sorted = [...clipSegments].sort((a, b) => a.start - b.start);
+    const idx = sorted.findIndex((s) => s.id === focusedSyncSegment.id);
+    const neighbor = sorted[idx + 1] ?? sorted[idx - 1] ?? null;
+    const removeId = focusedSyncSegment.id;
+    commitSegmentsUpdate((list) => list.filter((s) => s.id !== removeId));
+    setSelectedSyncSegId(neighbor ? neighbor.id : null);
+  }, [onSegmentsChange, focusedSyncSegment, clipSegments, commitSegmentsUpdate]);
 
   // Tap-to-Sync: Stamp active caption's Start to current live audio playhead
   const handleTapStampStart = useCallback(() => {
@@ -766,7 +716,7 @@ export function ClipPreviewPlayer({
         if (seg.id !== focusedSyncSegment.id) return seg;
         const nextStart = Math.max(clip.startTime, Math.min(clip.endTime - 0.2, playheadAbs));
         const nextEnd = Math.max(nextStart + 0.25, seg.end);
-        return rebuildSegmentWordsProportional({ ...seg, start: nextStart, end: nextEnd });
+        return rebuildSegmentWordsWeighted({ ...seg, start: nextStart, end: nextEnd });
       })
     );
   }, [onSegmentsChange, focusedSyncSegment, clip.startTime, clip.endTime, relTime, commitSegmentsUpdate]);
@@ -781,7 +731,7 @@ export function ClipPreviewPlayer({
       list.map((seg) => {
         if (seg.id === focusedSyncSegment.id) {
           const nextEnd = Math.min(clip.endTime, Math.max(seg.start + 0.2, playheadAbs));
-          return rebuildSegmentWordsProportional({ ...seg, end: nextEnd });
+          return rebuildSegmentWordsWeighted({ ...seg, end: nextEnd });
         }
         return seg;
       })
@@ -799,7 +749,70 @@ export function ClipPreviewPlayer({
     handleLiveNudgeTiming(Math.round(deltaSec * 1000));
   }, [onSegmentsChange, focusedSyncSegment, clip.startTime, relTime, handleLiveNudgeTiming]);
 
-  // Global window pointer move/up listeners for live timeline segment dragging and per-word boundary dragging
+  // Keep zoomed timeline auto-scrolled around the live playhead while playing
+  useEffect(() => {
+    if (!isPlaying || timelineZoom <= 1 || timelineDragState || !showLiveSyncDock) return;
+    const scroller = timelineScrollRef.current;
+    if (!scroller) return;
+    const playheadX = (relTime / Math.max(0.5, clipDuration)) * scroller.scrollWidth;
+    const leftBound = scroller.scrollLeft + scroller.clientWidth * 0.12;
+    const rightBound = scroller.scrollLeft + scroller.clientWidth * 0.82;
+    if (playheadX < leftBound || playheadX > rightBound) {
+      scroller.scrollLeft = Math.max(0, playheadX - scroller.clientWidth * 0.35);
+    }
+  }, [isPlaying, timelineZoom, timelineDragState, showLiveSyncDock, relTime, clipDuration]);
+
+  // Guarded Studio keyboard shortcuts: Space (Play/Pause), S (Split at Playhead), [ / ] (Nudge -100ms / +100ms)
+  useEffect(() => {
+    if (!canInteractiveAdjustCaptions || showingRendered || !showControls) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (editingOnScreenSegId !== null) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (e.code === 'Space') {
+        if (target && (target.tagName === 'BUTTON' || target.tagName === 'A')) return;
+        e.preventDefault();
+        void togglePlay();
+        return;
+      }
+
+      if (!showLiveSyncDock || !onSegmentsChange) return;
+      if (e.key === 's' || e.key === 'S') {
+        e.preventDefault();
+        handleSplitAtPlayhead();
+      } else if (e.key === '[') {
+        e.preventDefault();
+        handleLiveNudgeTiming(-100);
+      } else if (e.key === ']') {
+        e.preventDefault();
+        handleLiveNudgeTiming(100);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    canInteractiveAdjustCaptions,
+    showingRendered,
+    showControls,
+    showLiveSyncDock,
+    editingOnScreenSegId,
+    onSegmentsChange,
+    handleSplitAtPlayhead,
+    handleLiveNudgeTiming,
+    togglePlay,
+  ]);
+
+  // Global window pointer move/up listeners for live timeline segment dragging (with magnetic snap) and per-word boundary dragging
   useEffect(() => {
     if (!timelineDragState || !onSegmentsChange) return;
     const onMove = (e: PointerEvent) => {
@@ -808,21 +821,53 @@ export function ClipPreviewPlayer({
       const rect = trackEl.getBoundingClientRect();
       const dxPx = e.clientX - timelineDragState.initialClientX;
       const deltaSec = (dxPx / Math.max(120, rect.width)) * clipDuration;
+      const snapThresholdSec = snapEnabled ? (10 / Math.max(120, rect.width)) * clipDuration : 0;
+
+      const snapTargetsAbs: number[] = [];
+      if (snapEnabled) {
+        snapTargetsAbs.push(clip.startTime + relTime);
+        for (const isl of speechIslands) {
+          snapTargetsAbs.push(clip.startTime + isl.start, clip.startTime + isl.end);
+        }
+        for (const other of clipSegments) {
+          if (other.id !== timelineDragState.segId) {
+            snapTargetsAbs.push(other.start, other.end);
+          }
+        }
+      }
+
+      const snapAbs = (candidate: number): number => {
+        if (!snapEnabled || snapThresholdSec <= 0) return candidate;
+        let best = candidate;
+        let bestDiff = snapThresholdSec;
+        for (const t of snapTargetsAbs) {
+          const d = Math.abs(t - candidate);
+          if (d <= bestDiff) {
+            bestDiff = d;
+            best = t;
+          }
+        }
+        return best;
+      };
 
       commitSegmentsUpdate((list) =>
         list.map((seg) => {
           if (seg.id !== timelineDragState.segId) return seg;
           const dur = Math.max(0.2, timelineDragState.initialEnd - timelineDragState.initialStart);
           if (timelineDragState.mode === 'move') {
+            const rawStart = timelineDragState.initialStart + deltaSec;
+            const snappedStart = snapAbs(rawStart);
+            const snappedEnd = snapAbs(rawStart + dur) - dur;
+            const chosenStart =
+              Math.abs(snappedEnd - rawStart) < Math.abs(snappedStart - rawStart)
+                ? snappedEnd
+                : snappedStart;
             const nextStart = Number(
-              Math.max(
-                clip.startTime,
-                Math.min(clip.endTime - dur, timelineDragState.initialStart + deltaSec)
-              ).toFixed(3)
+              Math.max(clip.startTime, Math.min(clip.endTime - dur, chosenStart)).toFixed(3)
             );
             const nextEnd = Number(Math.min(clip.endTime, nextStart + dur).toFixed(3));
             const shift = nextStart - seg.start;
-            return {
+            return clampSegmentWords({
               ...seg,
               start: nextStart,
               end: nextEnd,
@@ -831,27 +876,23 @@ export function ClipPreviewPlayer({
                 start: Number((w.start + shift).toFixed(3)),
                 end: Number((w.end + shift).toFixed(3)),
               })),
-            };
+            });
           } else if (timelineDragState.mode === 'start') {
+            const snapped = snapAbs(timelineDragState.initialStart + deltaSec);
             const nextStart = Number(
-              Math.max(
-                clip.startTime,
-                Math.min(timelineDragState.initialEnd - 0.2, timelineDragState.initialStart + deltaSec)
-              ).toFixed(3)
+              Math.max(clip.startTime, Math.min(timelineDragState.initialEnd - 0.2, snapped)).toFixed(3)
             );
-            return rebuildSegmentWordsProportional({
+            return rebuildSegmentWordsWeighted({
               ...seg,
               start: nextStart,
               end: timelineDragState.initialEnd,
             });
           } else {
+            const snapped = snapAbs(timelineDragState.initialEnd + deltaSec);
             const nextEnd = Number(
-              Math.min(
-                clip.endTime,
-                Math.max(timelineDragState.initialStart + 0.2, timelineDragState.initialEnd + deltaSec)
-              ).toFixed(3)
+              Math.min(clip.endTime, Math.max(timelineDragState.initialStart + 0.2, snapped)).toFixed(3)
             );
-            return rebuildSegmentWordsProportional({
+            return rebuildSegmentWordsWeighted({
               ...seg,
               start: timelineDragState.initialStart,
               end: nextEnd,
@@ -867,7 +908,18 @@ export function ClipPreviewPlayer({
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
     };
-  }, [timelineDragState, onSegmentsChange, clipDuration, clip.startTime, clip.endTime, commitSegmentsUpdate]);
+  }, [
+    timelineDragState,
+    onSegmentsChange,
+    clipDuration,
+    clip.startTime,
+    clip.endTime,
+    snapEnabled,
+    relTime,
+    speechIslands,
+    clipSegments,
+    commitSegmentsUpdate,
+  ]);
 
   useEffect(() => {
     if (!wordBoundaryDrag || !onSegmentsChange) return;
@@ -1365,6 +1417,8 @@ export function ClipPreviewPlayer({
                         </div>
                         {prevSeg && (
                           <div
+                            dir={isRtlText(prevSeg.text) ? 'rtl' : 'ltr'}
+                            style={{ fontFamily: getCanvasFontStack(cs.fontFamily, prevSeg.text) }}
                             onClick={(e) => {
                               e.stopPropagation();
                               seekToClipRelative(Math.max(0, prevSeg.start - clip.startTime));
@@ -1375,12 +1429,18 @@ export function ClipPreviewPlayer({
                           </div>
                         )}
                         {currSeg && (
-                          <div className="text-xs sm:text-sm font-semibold text-emerald-300 leading-snug">
+                          <div
+                            dir={isRtlText(currSeg.text) ? 'rtl' : 'ltr'}
+                            style={{ fontFamily: getCanvasFontStack(cs.fontFamily, currSeg.text) }}
+                            className="text-xs sm:text-sm font-semibold text-emerald-300 leading-snug"
+                          >
                             {currSeg.text}
                           </div>
                         )}
                         {nextSeg && (
                           <div
+                            dir={isRtlText(nextSeg.text) ? 'rtl' : 'ltr'}
+                            style={{ fontFamily: getCanvasFontStack(cs.fontFamily, nextSeg.text) }}
                             onClick={(e) => {
                               e.stopPropagation();
                               seekToClipRelative(Math.max(0, nextSeg.start - clip.startTime));
@@ -1672,7 +1732,7 @@ export function ClipPreviewPlayer({
             if (clean) {
               commitSegmentsUpdate((list) =>
                 list.map((seg) =>
-                  seg.id === editingOnScreenSegId ? rebuildSegmentWordsProportional(seg, clean) : seg
+                  seg.id === editingOnScreenSegId ? rebuildSegmentWordsWeighted(seg, clean) : seg
                 )
               );
             }
@@ -1788,7 +1848,10 @@ export function ClipPreviewPlayer({
                 isRtlText(activeCaptionGroup.group.map((w) => w.word).join(' ')) ? 'rtl' : 'ltr'
               }
               style={{
-                fontFamily: cs.fontFamily,
+                fontFamily: getCanvasFontStack(
+                  cs.fontFamily,
+                  activeCaptionGroup.group.map((w) => w.word).join(' ')
+                ),
                 fontSize: `${wysiwygMetrics.fontSizePx}px`,
                 fontWeight: cs.fontWeight,
                 fontStyle: cs.italic ? 'italic' : 'normal',
@@ -2156,157 +2219,357 @@ export function ClipPreviewPlayer({
 
           {showLiveSyncDock && (
             <>
-              {/* 1. Interactive Voice Peak Audio Waveform + Draggable Caption Segment Blocks */}
-              <div className="space-y-1">
-                <div className="flex items-center justify-between text-[10px] text-zinc-400 font-mono">
-                  <span>
-                    VOICE WAVEFORM &amp; CAPTION TRACK ({clipSegments.length} lines · drag block edges to resize or body to slide)
-                  </span>
-                  <span className="text-emerald-300 tabular-nums">
-                    Playhead: {relTime.toFixed(2)}s / {clipDuration.toFixed(2)}s
-                  </span>
-                </div>
-
-                <div
-                  ref={waveformTrackRef}
-                  onClick={(e) => {
-                    if (timelineDragState) return;
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const clickRatio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(100, rect.width)));
-                    seekToClipRelative(clickRatio * clipDuration);
-                  }}
-                  className="relative h-16 w-full rounded-lg bg-[#040B07] border border-[#10B981]/25 overflow-hidden cursor-pointer select-none"
-                >
-                  {/* Acoustic Speech Island Highlights */}
-                  {speechIslands.map((isl, idx) => {
-                    const leftPct = Math.max(0, Math.min(100, (isl.start / clipDuration) * 100));
-                    const widthPct = Math.max(0.5, Math.min(100 - leftPct, ((isl.end - isl.start) / clipDuration) * 100));
-                    return (
-                      <div
-                        key={`isl_${idx}`}
-                        style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                        className="absolute inset-y-0 bg-[#10B981]/[0.06] border-x border-[#10B981]/15 pointer-events-none"
-                      />
-                    );
-                  })}
-
-                  {/* Voice Peak Waveform Bars */}
-                  <div className="absolute inset-0 flex items-end justify-between px-0.5 pb-1 pt-5 gap-[1px] pointer-events-none">
-                    {(waveformPeaks.length > 0 ? waveformPeaks : Array.from({ length: 100 }, () => 25)).map(
-                      (peak, idx, arr) => {
-                        const barTime = ((idx + 0.5) / arr.length) * clipDuration;
-                        const isPassed = barTime <= relTime;
-                        const isVoicePeak = peak >= 28;
-                        return (
-                          <div
-                            key={idx}
-                            style={{ height: `${Math.max(10, Math.min(100, peak))}%` }}
-                            className={`flex-1 rounded-t-[1px] transition-colors ${
-                              isPassed
-                                ? isVoicePeak
-                                  ? 'bg-[#10B981]/75'
-                                  : 'bg-[#10B981]/30'
-                                : isVoicePeak
-                                  ? 'bg-[#D4AF37]/55'
-                                  : 'bg-zinc-700/40'
-                            }`}
-                          />
-                        );
-                      }
-                    )}
+              {/* 1. Zoom, Expand, Snap & Line Edit Toolbar + Zoomable Scrollable Voice Waveform & Time Ruler */}
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-zinc-400 font-mono">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span>
+                      TIMELINE ({clipSegments.length} lines · drag edges to trim)
+                    </span>
+                    <span className="text-emerald-300 tabular-nums">
+                      · {relTime.toFixed(2)}s / {clipDuration.toFixed(2)}s
+                    </span>
                   </div>
 
-                  {/* Draggable Caption Phrase Blocks on top of Waveform */}
-                  {clipSegments.map((seg) => {
-                    const relStart = Math.max(0, seg.start - clip.startTime);
-                    const relEnd = Math.min(clipDuration, Math.max(relStart + 0.15, seg.end - clip.startTime));
-                    const leftPct = Math.max(0, Math.min(99, (relStart / clipDuration) * 100));
-                    const widthPct = Math.max(1.5, Math.min(100 - leftPct, ((relEnd - relStart) / clipDuration) * 100));
-                    const isFocused = focusedSyncSegment?.id === seg.id;
-                    const isPlayingNow = activeCaptionGroup?.segmentId === seg.id;
-
-                    return (
-                      <div
-                        key={seg.id}
-                        style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setSelectedSyncSegId(seg.id);
-                          seekToClipRelative(relStart + 0.02);
-                        }}
-                        onPointerDown={(e) => {
-                          if (!onSegmentsChange) return;
-                          e.stopPropagation();
-                          setSelectedSyncSegId(seg.id);
-                          setTimelineDragState({
-                            segId: seg.id,
-                            mode: 'move',
-                            initialClientX: e.clientX,
-                            initialStart: seg.start,
-                            initialEnd: seg.end,
-                          });
-                        }}
-                        title={`${seg.text} (${relStart.toFixed(2)}s → ${relEnd.toFixed(2)}s)\nDrag body to move · Drag left/right edges to trim`}
-                        className={`absolute top-1.5 bottom-1.5 rounded-md border flex items-center justify-between overflow-hidden transition-colors ${
-                          onSegmentsChange ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
-                        } ${
-                          isPlayingNow
-                            ? 'bg-[#059669]/75 border-[#F5C451] text-white z-20 shadow-md'
-                            : isFocused
-                              ? 'bg-[#10B981]/45 border-[#10B981] text-emerald-100 z-10'
-                              : 'bg-[#0F2419]/75 border-[#10B981]/35 text-zinc-200 hover:bg-[#143323]/85'
-                        }`}
+                  {/* Zoom (1x–8x), Expand Height & Magnetic Snap Controls */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="inline-flex items-center rounded-md overflow-hidden border border-[#D4AF37]/25 bg-[#09130D]">
+                      <button
+                        type="button"
+                        onClick={() => setTimelineZoom((z) => Math.max(1, Number((z - 0.5).toFixed(1))))}
+                        title="Zoom out timeline"
+                        className="px-1.5 py-1 text-zinc-300 hover:bg-[#13261C] hover:text-white"
                       >
-                        {/* Left Edge Start Trim Handle */}
-                        {onSegmentsChange && (
-                          <div
-                            onPointerDown={(e) => {
-                              e.stopPropagation();
-                              setSelectedSyncSegId(seg.id);
-                              setTimelineDragState({
-                                segId: seg.id,
-                                mode: 'start',
-                                initialClientX: e.clientX,
-                                initialStart: seg.start,
-                                initialEnd: seg.end,
-                              });
-                            }}
-                            title="Drag left edge to adjust caption start time"
-                            className="w-1.5 h-full bg-[#F5C451]/70 hover:bg-[#F5C451] cursor-ew-resize shrink-0"
-                          />
-                        )}
+                        <ZoomOut className="w-3 h-3" />
+                      </button>
+                      {([1, 2, 4, 8] as const).map((presetZ) => (
+                        <button
+                          key={presetZ}
+                          type="button"
+                          onClick={() => setTimelineZoom(presetZ)}
+                          className={`px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
+                            Math.abs(timelineZoom - presetZ) < 0.25
+                              ? 'bg-[#059669] text-white'
+                              : 'text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          {presetZ === 1 ? 'Fit' : `${presetZ}x`}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => setTimelineZoom((z) => Math.min(8, Number((z + 0.5).toFixed(1))))}
+                        title="Zoom in timeline"
+                        className="px-1.5 py-1 text-zinc-300 hover:bg-[#13261C] hover:text-white"
+                      >
+                        <ZoomIn className="w-3 h-3" />
+                      </button>
+                    </div>
 
-                        <span className="px-1.5 text-[10px] font-medium truncate select-none">
-                          {seg.text}
-                        </span>
+                    <input
+                      type="range"
+                      min={1}
+                      max={8}
+                      step={0.5}
+                      value={timelineZoom}
+                      onChange={(e) => setTimelineZoom(Number(e.target.value))}
+                      title={`Timeline Zoom: ${timelineZoom}x`}
+                      aria-label="Timeline Zoom"
+                      className="w-16 accent-[#10B981] h-1 bg-[#132219] rounded cursor-pointer hidden sm:block"
+                    />
 
-                        {/* Right Edge End Trim Handle */}
-                        {onSegmentsChange && (
+                    <button
+                      type="button"
+                      onClick={() => setSnapEnabled((v) => !v)}
+                      title="Toggle magnetic snapping to playhead, speech islands, and neighboring captions"
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-semibold transition-colors ${
+                        snapEnabled
+                          ? 'bg-[#059669]/25 border-[#10B981]/60 text-emerald-200'
+                          : 'bg-[#0E1913] border-white/10 text-zinc-400'
+                      }`}
+                    >
+                      <Magnet className="w-3 h-3 text-[#F5C451]" />
+                      Snap {snapEnabled ? 'ON' : 'OFF'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setTimelineExpanded((v) => !v)}
+                      title={timelineExpanded ? 'Switch to compact timeline height' : 'Expand timeline height for detailed editing'}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#D4AF37]/25 bg-[#0E1913] hover:bg-[#15261D] text-[10px] font-semibold text-zinc-200 transition-colors"
+                    >
+                      {timelineExpanded ? (
+                        <>
+                          <Minimize2 className="w-3 h-3 text-[#F5C451]" />
+                          Compact
+                        </>
+                      ) : (
+                        <>
+                          <Maximize2 className="w-3 h-3 text-[#F5C451]" />
+                          Expand
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Structural Segment Action Bar: Split at Playhead (S), Merge with Next, Delete Line + Shortcut Hint */}
+                {onSegmentsChange && (
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px]">
+                    <div className="flex flex-wrap items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={!focusedSyncSegment && !activeCaptionGroup?.segment}
+                        onClick={handleSplitAtPlayhead}
+                        title="Split active caption line at current playhead (Shortcut: S)"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#0E1F16] hover:bg-[#152E21] disabled:opacity-40 border border-[#10B981]/35 font-semibold text-emerald-200 transition-colors"
+                      >
+                        <Scissors className="w-3 h-3 text-[#F5C451]" />
+                        Split at Playhead (S)
+                      </button>
+                      <button
+                        type="button"
+                        disabled={
+                          !focusedSyncSegment ||
+                          clipSegments.findIndex((s) => s.id === focusedSyncSegment.id) >= clipSegments.length - 1
+                        }
+                        onClick={handleMergeWithNext}
+                        title="Merge selected caption line with the next caption line"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#0E1913] hover:bg-[#14241B] disabled:opacity-40 border border-[#D4AF37]/25 font-medium text-zinc-200 transition-colors"
+                      >
+                        <Merge className="w-3 h-3 text-[#10B981]" />
+                        Merge with Next
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!focusedSyncSegment || clipSegments.length <= 1}
+                        onClick={handleDeleteFocusedLine}
+                        title="Delete focused caption line"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-rose-950/35 hover:bg-rose-900/45 disabled:opacity-40 border border-rose-500/30 font-medium text-rose-200 transition-colors"
+                      >
+                        <Trash2 className="w-3 h-3 text-rose-400" />
+                        Delete Line
+                      </button>
+                    </div>
+                    <span className="font-mono text-[9px] text-zinc-500 hidden md:inline">
+                      Shortcuts: Space = Play/Pause · S = Split · [ / ] = ±100ms
+                    </span>
+                  </div>
+                )}
+
+                {/* Horizontal Scroll Container for Zoomed Time Ruler + Waveform + Caption Track */}
+                <div
+                  ref={timelineScrollRef}
+                  className="w-full overflow-x-auto rounded-lg bg-[#040B07] border border-[#10B981]/25"
+                >
+                  <div
+                    style={{ width: `${timelineZoom * 100}%`, minWidth: '100%' }}
+                    className="relative"
+                  >
+                    {/* Clickable Time Ruler */}
+                    {(() => {
+                      const visibleDur = clipDuration / Math.max(1, timelineZoom);
+                      const tickStep =
+                        visibleDur <= 6
+                          ? 0.5
+                          : visibleDur <= 15
+                            ? 1
+                            : visibleDur <= 35
+                              ? 2
+                              : visibleDur <= 90
+                                ? 5
+                                : 10;
+                      const ticks: number[] = [];
+                      for (let t = 0; t <= clipDuration + 0.001; t += tickStep) {
+                        ticks.push(Number(t.toFixed(2)));
+                      }
+                      return (
+                        <div
+                          onClick={(e) => {
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            const clickRatio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(100, rect.width)));
+                            seekToClipRelative(clickRatio * clipDuration);
+                          }}
+                          title="Click anywhere on the time ruler to seek"
+                          className="relative h-5 w-full border-b border-[#10B981]/20 bg-[#06110B] cursor-pointer select-none overflow-hidden"
+                        >
+                          {ticks.map((t) => {
+                            const pct = Math.min(99.5, (t / clipDuration) * 100);
+                            return (
+                              <div
+                                key={t}
+                                style={{ left: `${pct}%` }}
+                                className="absolute top-0 bottom-0 flex items-center pl-1 border-l border-white/15 pointer-events-none"
+                              >
+                                <span className="font-mono text-[9px] text-zinc-400 tabular-nums whitespace-nowrap">
+                                  {formatTimecode(t, tickStep < 1)}
+                                </span>
+                              </div>
+                            );
+                          })}
+                          {/* Ruler Playhead Marker */}
                           <div
-                            onPointerDown={(e) => {
-                              e.stopPropagation();
-                              setSelectedSyncSegId(seg.id);
-                              setTimelineDragState({
-                                segId: seg.id,
-                                mode: 'end',
-                                initialClientX: e.clientX,
-                                initialStart: seg.start,
-                                initialEnd: seg.end,
-                              });
-                            }}
-                            title="Drag right edge to adjust caption end time"
-                            className="w-1.5 h-full bg-[#F5C451]/70 hover:bg-[#F5C451] cursor-ew-resize shrink-0"
+                            style={{ left: `${Math.max(0, Math.min(100, (relTime / clipDuration) * 100))}%` }}
+                            className="absolute top-0 bottom-0 w-0.5 bg-[#F5C451] z-20 pointer-events-none"
                           />
+                        </div>
+                      );
+                    })()}
+
+                    {/* Inner Waveform & Caption Segments Track (Expanded h-32 vs Compact h-16) */}
+                    <div
+                      ref={waveformTrackRef}
+                      onClick={(e) => {
+                        if (timelineDragState) return;
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const clickRatio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(100, rect.width)));
+                        seekToClipRelative(clickRatio * clipDuration);
+                      }}
+                      className={`relative ${timelineExpanded ? 'h-32' : 'h-16'} w-full overflow-hidden cursor-pointer select-none transition-[height] duration-150`}
+                    >
+                      {/* Acoustic Speech Island Highlights */}
+                      {speechIslands.map((isl, idx) => {
+                        const leftPct = Math.max(0, Math.min(100, (isl.start / clipDuration) * 100));
+                        const widthPct = Math.max(0.5, Math.min(100 - leftPct, ((isl.end - isl.start) / clipDuration) * 100));
+                        return (
+                          <div
+                            key={`isl_${idx}`}
+                            style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                            className="absolute inset-y-0 bg-[#10B981]/[0.06] border-x border-[#10B981]/15 pointer-events-none"
+                          />
+                        );
+                      })}
+
+                      {/* Voice Peak Waveform Bars */}
+                      <div className="absolute inset-0 flex items-end justify-between px-0.5 pb-1 pt-5 gap-[1px] pointer-events-none">
+                        {(waveformPeaks.length > 0 ? waveformPeaks : Array.from({ length: 100 }, () => 25)).map(
+                          (peak, idx, arr) => {
+                            const barTime = ((idx + 0.5) / arr.length) * clipDuration;
+                            const isPassed = barTime <= relTime;
+                            const isVoicePeak = peak >= 28;
+                            return (
+                              <div
+                                key={idx}
+                                style={{ height: `${Math.max(10, Math.min(100, peak))}%` }}
+                                className={`flex-1 rounded-t-[1px] transition-colors ${
+                                  isPassed
+                                    ? isVoicePeak
+                                      ? 'bg-[#10B981]/75'
+                                      : 'bg-[#10B981]/30'
+                                    : isVoicePeak
+                                      ? 'bg-[#D4AF37]/55'
+                                      : 'bg-zinc-700/40'
+                                }`}
+                              />
+                            );
+                          }
                         )}
                       </div>
-                    );
-                  })}
 
-                  {/* Live Playhead Vertical Indicator */}
-                  <div
-                    style={{ left: `${Math.max(0, Math.min(100, (relTime / clipDuration) * 100))}%` }}
-                    className="absolute inset-y-0 w-0.5 bg-[#F5C451] shadow-[0_0_8px_#F5C451] z-30 pointer-events-none"
-                  />
+                      {/* Draggable Caption Phrase Blocks on top of Waveform */}
+                      {clipSegments.map((seg) => {
+                        const relStart = Math.max(0, seg.start - clip.startTime);
+                        const relEnd = Math.min(clipDuration, Math.max(relStart + 0.15, seg.end - clip.startTime));
+                        const leftPct = Math.max(0, Math.min(99, (relStart / clipDuration) * 100));
+                        const widthPct = Math.max(1.5, Math.min(100 - leftPct, ((relEnd - relStart) / clipDuration) * 100));
+                        const isFocused = focusedSyncSegment?.id === seg.id;
+                        const isPlayingNow = activeCaptionGroup?.segmentId === seg.id;
+
+                        return (
+                          <div
+                            key={seg.id}
+                            style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedSyncSegId(seg.id);
+                              seekToClipRelative(relStart + 0.02);
+                            }}
+                            onPointerDown={(e) => {
+                              if (!onSegmentsChange) return;
+                              e.stopPropagation();
+                              setSelectedSyncSegId(seg.id);
+                              setTimelineDragState({
+                                segId: seg.id,
+                                mode: 'move',
+                                initialClientX: e.clientX,
+                                initialStart: seg.start,
+                                initialEnd: seg.end,
+                              });
+                            }}
+                            title={`${seg.text} (${relStart.toFixed(2)}s → ${relEnd.toFixed(2)}s)\nDrag body to move · Drag left/right edges to trim`}
+                            className={`absolute top-1.5 bottom-1.5 rounded-md border flex items-center justify-between overflow-hidden transition-colors ${
+                              onSegmentsChange ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
+                            } ${
+                              isPlayingNow
+                                ? 'bg-[#059669]/75 border-[#F5C451] text-white z-20 shadow-md'
+                                : isFocused
+                                  ? 'bg-[#10B981]/45 border-[#10B981] text-emerald-100 z-10'
+                                  : 'bg-[#0F2419]/75 border-[#10B981]/35 text-zinc-200 hover:bg-[#143323]/85'
+                            }`}
+                          >
+                            {/* Left Edge Start Trim Handle */}
+                            {onSegmentsChange && (
+                              <div
+                                onPointerDown={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedSyncSegId(seg.id);
+                                  setTimelineDragState({
+                                    segId: seg.id,
+                                    mode: 'start',
+                                    initialClientX: e.clientX,
+                                    initialStart: seg.start,
+                                    initialEnd: seg.end,
+                                  });
+                                }}
+                                title="Drag left edge to adjust caption start time"
+                                className="w-1.5 h-full bg-[#F5C451]/70 hover:bg-[#F5C451] cursor-ew-resize shrink-0"
+                              />
+                            )}
+
+                            <div className="flex-1 min-w-0 px-1.5 flex flex-col justify-center overflow-hidden">
+                              <span
+                                className={`text-[10px] font-medium select-none ${
+                                  timelineExpanded ? 'line-clamp-2 leading-tight' : 'truncate'
+                                }`}
+                              >
+                                {seg.text}
+                              </span>
+                              {timelineExpanded && (
+                                <span className="font-mono text-[8px] text-emerald-200/80 tabular-nums mt-0.5 truncate">
+                                  {relStart.toFixed(2)}s–{relEnd.toFixed(2)}s · {seg.words.length}w
+                                </span>
+                              )}
+                            </div>
+
+                            {/* Right Edge End Trim Handle */}
+                            {onSegmentsChange && (
+                              <div
+                                onPointerDown={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedSyncSegId(seg.id);
+                                  setTimelineDragState({
+                                    segId: seg.id,
+                                    mode: 'end',
+                                    initialClientX: e.clientX,
+                                    initialStart: seg.start,
+                                    initialEnd: seg.end,
+                                  });
+                                }}
+                                title="Drag right edge to adjust caption end time"
+                                className="w-1.5 h-full bg-[#F5C451]/70 hover:bg-[#F5C451] cursor-ew-resize shrink-0"
+                              />
+                            )}
+                          </div>
+                        );
+                      })}
+
+                      {/* Live Playhead Vertical Indicator */}
+                      <div
+                        style={{ left: `${Math.max(0, Math.min(100, (relTime / clipDuration) * 100))}%` }}
+                        className="absolute inset-y-0 w-0.5 bg-[#F5C451] shadow-[0_0_8px_#F5C451] z-30 pointer-events-none"
+                      />
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -2353,7 +2616,7 @@ export function ClipPreviewPlayer({
                             if (wIdx + 1 < words.length && words[wIdx + 1].start < nextEnd) {
                               words[wIdx + 1].start = nextEnd;
                             }
-                            return { ...seg, words };
+                            return clampSegmentWords({ ...seg, words });
                           })
                         );
                       };

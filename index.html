@@ -11,7 +11,7 @@
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Anton&family=Bangers&family=Bebas+Neue&family=Cinzel:wght@600;700;800&family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600;700&family=Montserrat:ital,wght@0,500..900;1,500..900&family=Noto+Nastaliq+Urdu:wght@400..700&family=Noto+Sans+Arabic:wght@400..800&family=Oswald:wght@500;600;700&family=Outfit:wght@500;600;700;800&family=Playfair+Display:ital,wght@0,600..800;1,600..800&family=Plus+Jakarta+Sans:wght@500;600;700;800&family=Poppins:ital,wght@0,500;0,600;0,700;0,800;1,600;1,700&family=Righteous&family=Rubik:ital,wght@0,500..800;1,500..800&family=Sora:wght@500;600;700;800&family=Space+Grotesk:wght@500;600;700&family=Syne:wght@600;700;800&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=Anton&family=Baloo+2:wght@500..800&family=Bangers&family=Bebas+Neue&family=Cinzel:wght@600;700;800&family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=Fredoka:wght@500..700&family=Inter:wght@400..800&family=JetBrains+Mono:wght@400;500;600;700&family=Lilita+One&family=Luckiest+Guy&family=Montserrat:ital,wght@0,500..900;1,500..900&family=Noto+Nastaliq+Urdu:wght@400..700&family=Noto+Sans+Arabic:wght@400..800&family=Noto+Sans+Devanagari:wght@400..800&family=Oswald:wght@500;600;700&family=Outfit:wght@500;600;700;800&family=Playfair+Display:ital,wght@0,600..800;1,600..800&family=Plus+Jakarta+Sans:wght@500;600;700;800&family=Poppins:ital,wght@0,500;0,600;0,700;0,800;1,600;1,700&family=Righteous&family=Rubik:ital,wght@0,500..800;1,500..800&family=Sora:wght@500;600;700;800&family=Space+Grotesk:wght@500;600;700&family=Syne:wght@600;700;800&family=Titan+One&display=swap" rel="stylesheet" />
   </head>
   <body class="bg-[#050A07] text-[#F3F6F3] antialiased selection:bg-[#D4AF37]/30 selection:text-[#FEF3C7]">
     <div id="root">
@@ -30,16 +30,50 @@
         function isBenignViteWsError(evOrReason) {
           if (!evOrReason) return false;
           var reason = evOrReason.reason || evOrReason.error || evOrReason;
-          var msg = String((reason && reason.message) || evOrReason.message || reason || '');
-          var stack = String((reason && reason.stack) || '');
-          var filename = String(evOrReason.filename || (evOrReason.target && evOrReason.target.src) || '');
-          var combined = (msg + '\n' + stack + '\n' + filename).toLowerCase();
-          return (
-            combined.indexOf('websocket closed without opened') !== -1 ||
-            combined.indexOf('failed to connect to websocket') !== -1 ||
-            (combined.indexOf('@vite/client') !== -1 &&
-              (combined.indexOf('websocket') !== -1 || combined.indexOf('hmr') !== -1))
+          var msg = String(
+            (reason && reason.message) ||
+              evOrReason.message ||
+              (typeof reason === 'string' ? reason : '')
+          ).trim();
+          var stack = String((reason && reason.stack) || evOrReason.stack || '');
+          var filename = String(
+            evOrReason.filename || (evOrReason.target && evOrReason.target.src) || ''
           );
+
+          var msgLower = msg.toLowerCase();
+          var sourceLower = (stack + '\n' + filename).toLowerCase();
+          var combinedLower = msgLower + '\n' + sourceLower;
+
+          // Never swallow real application, transcription, API, auth, memory, or media errors
+          if (
+            combinedLower.indexOf('transcription') !== -1 ||
+            combinedLower.indexOf('not_found') !== -1 ||
+            combinedLower.indexOf('unauthenticated') !== -1 ||
+            combinedLower.indexOf('api key') !== -1 ||
+            combinedLower.indexOf('gemini') !== -1 ||
+            combinedLower.indexOf('memory') !== -1 ||
+            combinedLower.indexOf('quota') !== -1 ||
+            combinedLower.indexOf('mediarecorder') !== -1 ||
+            combinedLower.indexOf('audiocontext') !== -1 ||
+            combinedLower.indexOf('ffmpeg') !== -1 ||
+            combinedLower.indexOf('/api/') !== -1
+          ) {
+            return false;
+          }
+
+          var isFromViteClient =
+            sourceLower.indexOf('@vite/client') !== -1 || msgLower.indexOf('[vite]') !== -1;
+
+          if (msgLower.indexOf('[vite] failed to connect to websocket') !== -1) {
+            return true;
+          }
+          if (msgLower.indexOf('websocket closed without opened') !== -1) {
+            if (sourceLower.trim().length > 0) {
+              return isFromViteClient;
+            }
+            return true;
+          }
+          return isFromViteClient && msgLower.indexOf('failed to connect to websocket') !== -1;
         }
 
         window.addEventListener(

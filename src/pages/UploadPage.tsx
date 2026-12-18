@@ -38,6 +38,8 @@ import {
   CAPTION_PRESETS,
   SUPPORTED_LANGUAGES,
   VISUAL_STYLE_PRESETS,
+  getCanvasFontStack,
+  getCaptionPreset,
   getPersistedAiModel,
   isAudioFilenameOrMime,
   isAudioProject,
@@ -45,12 +47,17 @@ import {
 } from '../../shared/presets.ts';
 import { api } from '../lib/api.ts';
 import {
-  buildWordsForSegment,
-  formatJsonFromClip,
-  formatSrtFromSegments,
-  formatTxtFromSegments,
-  formatVttFromSegments,
-} from '../lib/browserFallback.ts';
+  formatAssCanonical,
+  formatJsonCanonical,
+  formatSrtCanonical,
+  formatTxtCanonical,
+  formatVttCanonical,
+  formatWordCase,
+  getActiveWordGroupAtTime,
+  getCanonicalCaptionStyle,
+  nudgeSegments,
+  rebuildSegmentWordsWeighted,
+} from '../../shared/captionSync.ts';
 import { uploadManager, useUploadManager } from '../lib/uploadManager.ts';
 import { formatBytes, formatDurationHuman, formatTimestamp, isRtlText } from '../lib/format.ts';
 import { AiModelSelector } from '../components/AiModelSelector.tsx';
@@ -122,6 +129,7 @@ export function UploadPage({
   const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
   const videoPreviewRef = useRef<HTMLVideoElement | null>(null);
   const [audioPlaying, setAudioPlaying] = useState(false);
+  const [videoPlaying, setVideoPlaying] = useState(false);
   const [audioCurrentTime, setAudioCurrentTime] = useState(0);
   const [videoCurrentTime, setVideoCurrentTime] = useState(0);
   const [audioDuration, setAudioDuration] = useState(0);
@@ -213,6 +221,7 @@ export function UploadPage({
     setSkipLocalBlob(false);
     setLocalPreviewUrl(undefined);
     setAudioPlaying(false);
+    setVideoPlaying(false);
     setAudioCurrentTime(0);
     setVideoCurrentTime(0);
     setAudioDuration(uploadedProject?.metadata?.duration || 0);
@@ -226,11 +235,39 @@ export function UploadPage({
     setEditableSegments(segs);
   }, [uploadedProject?.id, uploadedProject?.updatedAt, primaryClip?.id, primaryClip?.updatedAt]);
 
+  // 60fps requestAnimationFrame playhead tracking for exact word-level highlight sync
+  useEffect(() => {
+    if (!audioPlaying && !videoPlaying) return;
+    let rafId = 0;
+    const tick = () => {
+      if (isUploadedAudio && audioPreviewRef.current) {
+        setAudioCurrentTime(audioPreviewRef.current.currentTime);
+      } else if (!isUploadedAudio && videoPreviewRef.current) {
+        setVideoCurrentTime(videoPreviewRef.current.currentTime);
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [audioPlaying, videoPlaying, isUploadedAudio]);
+
+  const activePreviewStyle = primaryClip?.captionStyle
+    ? getCanonicalCaptionStyle(uploadedProject, primaryClip)
+    : getCaptionPreset(config.captionPresetId);
   const activePlaybackTime = isUploadedAudio ? audioCurrentTime : videoCurrentTime;
+  const clipOrigin = primaryClip?.startTime || 0;
+  const activeCaptionGroup = getActiveWordGroupAtTime(
+    editableSegments,
+    activePreviewStyle,
+    clipOrigin,
+    Math.max(0, activePlaybackTime - clipOrigin)
+  );
   const activeCaptionSegment =
+    activeCaptionGroup?.segment ||
     editableSegments.find(
       (s) => activePlaybackTime >= s.start - 0.05 && activePlaybackTime <= s.end + 0.1
-    ) || null;
+    ) ||
+    null;
 
   const seekMediaTo = (sec: number) => {
     const safeSec = Math.max(0, sec);
@@ -242,6 +279,31 @@ export function UploadPage({
       videoPreviewRef.current.currentTime = safeSec;
       setVideoCurrentTime(safeSec);
       void videoPreviewRef.current.play().catch(() => {});
+    }
+  };
+
+  const flushPendingCaptionSave = async (overrideSegments?: TranscriptSegment[]): Promise<void> => {
+    if (saveCaptionsTimeoutRef.current) {
+      clearTimeout(saveCaptionsTimeoutRef.current);
+      saveCaptionsTimeoutRef.current = null;
+    }
+    const pending = pendingSavePayloadRef.current;
+    const segmentsToSave = overrideSegments ?? pending?.segments;
+    if (!pending || !onSaveClip || !segmentsToSave) {
+      pendingSavePayloadRef.current = null;
+      return;
+    }
+    pendingSavePayloadRef.current = null;
+    setSavingCaptions(true);
+    try {
+      await onSaveClip(pending.projectId, {
+        ...pending.clip,
+        customSegments: segmentsToSave,
+      });
+    } catch (err) {
+      console.warn('[Caption Save Warning]', err);
+    } finally {
+      setSavingCaptions(false);
     }
   };
 
@@ -263,31 +325,7 @@ export function UploadPage({
     };
   }, [onSaveClip]);
 
-  const handleUpdateSegmentInline = (
-    segmentId: string,
-    patch: { start?: number; end?: number; text?: string }
-  ) => {
-    const nextSegments = editableSegments.map((seg) => {
-      if (seg.id !== segmentId) return seg;
-      const nextStart =
-        patch.start !== undefined && Number.isFinite(patch.start)
-          ? Math.max(0, Number(patch.start.toFixed(2)))
-          : seg.start;
-      const nextEnd =
-        patch.end !== undefined && Number.isFinite(patch.end)
-          ? Math.max(nextStart + 0.2, Number(patch.end.toFixed(2)))
-          : Math.max(nextStart + 0.2, seg.end);
-      const nextText = patch.text !== undefined ? patch.text : seg.text;
-      return {
-        ...seg,
-        start: nextStart,
-        end: nextEnd,
-        text: nextText,
-        words: buildWordsForSegment(nextText, nextStart, nextEnd),
-      };
-    });
-    setEditableSegments(nextSegments);
-
+  const scheduleSegmentsSave = (nextSegments: TranscriptSegment[]) => {
     if (uploadedProject && primaryClip && onSaveClip) {
       pendingSavePayloadRef.current = {
         projectId: uploadedProject.id,
@@ -298,25 +336,59 @@ export function UploadPage({
         clearTimeout(saveCaptionsTimeoutRef.current);
       }
       setSavingCaptions(true);
-      saveCaptionsTimeoutRef.current = setTimeout(async () => {
-        saveCaptionsTimeoutRef.current = null;
-        const payload = pendingSavePayloadRef.current;
-        if (!payload) {
-          setSavingCaptions(false);
-          return;
-        }
-        pendingSavePayloadRef.current = null;
-        try {
-          await onSaveClip(payload.projectId, {
-            ...payload.clip,
-            customSegments: payload.segments,
-          });
-        } catch (err) {
-          console.warn('[Caption Save Warning]', err);
-        } finally {
-          setSavingCaptions(false);
-        }
+      saveCaptionsTimeoutRef.current = setTimeout(() => {
+        void flushPendingCaptionSave();
       }, 350);
+    }
+  };
+
+  const handleUpdateSegmentInline = (
+    segmentId: string,
+    patch: { start?: number; end?: number; text?: string }
+  ) => {
+    const nextSegments = editableSegments.map((seg) => {
+      if (seg.id !== segmentId) return seg;
+      const nextStart =
+        patch.start !== undefined && Number.isFinite(patch.start)
+          ? Math.max(0, Number(patch.start.toFixed(3)))
+          : seg.start;
+      const nextEnd =
+        patch.end !== undefined && Number.isFinite(patch.end)
+          ? Math.max(nextStart + 0.2, Number(patch.end.toFixed(3)))
+          : Math.max(nextStart + 0.2, seg.end);
+      const nextText = patch.text !== undefined ? patch.text : seg.text;
+      return rebuildSegmentWordsWeighted(
+        {
+          ...seg,
+          start: nextStart,
+          end: nextEnd,
+        },
+        nextText
+      );
+    });
+    setEditableSegments(nextSegments);
+    scheduleSegmentsSave(nextSegments);
+  };
+
+  const handleNudgeAllSegments = async (deltaMs: number) => {
+    if (!uploadedProject || editableSegments.length === 0) return;
+    const minBound = primaryClip?.startTime ?? 0;
+    const maxBound = Math.max(
+      minBound + 1,
+      primaryClip?.endTime ?? uploadedProject.metadata?.duration ?? 3600
+    );
+    const nextSegments = nudgeSegments(editableSegments, minBound, maxBound, {
+      deltaMs,
+      scope: 'all',
+    });
+    setEditableSegments(nextSegments);
+    if (uploadedProject && primaryClip && onSaveClip) {
+      pendingSavePayloadRef.current = {
+        projectId: uploadedProject.id,
+        clip: primaryClip,
+        segments: nextSegments,
+      };
+      await flushPendingCaptionSave(nextSegments);
     }
   };
 
@@ -332,43 +404,78 @@ export function UploadPage({
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const handleDownloadCaptionFormat = (format: 'srt' | 'vtt' | 'txt' | 'json') => {
+  const handleDownloadCaptionFormat = async (format: 'srt' | 'vtt' | 'txt' | 'json' | 'ass') => {
     if (!uploadedProject || editableSegments.length === 0) return;
+    await flushPendingCaptionSave();
     const baseName =
       (uploadedProject.name || 'captions').replace(/[^a-zA-Z0-9-_]/g, '_') || 'captions';
-    const clipStart = primaryClip?.startTime || 0;
+    const dummyClip: ClipRecord =
+      primaryClip ||
+      ({
+        id: uploadedProject.id,
+        projectId: uploadedProject.id,
+        title: uploadedProject.name,
+        startTime: 0,
+        endTime: uploadedProject.metadata?.duration || 30,
+        captionStyle: activePreviewStyle,
+        framing: { aspectRatio: config.aspectRatio },
+      } as ClipRecord);
+
     if (format === 'srt') {
       triggerDownloadFile(
-        formatSrtFromSegments(editableSegments, clipStart),
+        formatSrtCanonical({
+          project: uploadedProject,
+          clip: dummyClip,
+          segments: editableSegments,
+          style: activePreviewStyle,
+        }),
         `${baseName}.srt`,
         'text/plain;charset=utf-8'
       );
     } else if (format === 'vtt') {
       triggerDownloadFile(
-        formatVttFromSegments(editableSegments, clipStart),
+        formatVttCanonical({
+          project: uploadedProject,
+          clip: dummyClip,
+          segments: editableSegments,
+          style: activePreviewStyle,
+        }),
         `${baseName}.vtt`,
         'text/vtt;charset=utf-8'
       );
     } else if (format === 'txt') {
       triggerDownloadFile(
-        formatTxtFromSegments(editableSegments, clipStart, true),
+        formatTxtCanonical({
+          project: uploadedProject,
+          clip: dummyClip,
+          segments: editableSegments,
+          style: activePreviewStyle,
+          includeTimestamps: true,
+        }),
         `${baseName}.txt`,
         'text/plain;charset=utf-8'
       );
     } else if (format === 'json') {
-      const dummyClip: ClipRecord =
-        primaryClip ||
-        ({
-          id: uploadedProject.id,
-          projectId: uploadedProject.id,
-          title: uploadedProject.name,
-          startTime: 0,
-          endTime: uploadedProject.metadata?.duration || 30,
-        } as ClipRecord);
       triggerDownloadFile(
-        formatJsonFromClip(uploadedProject, dummyClip, editableSegments),
+        formatJsonCanonical({
+          project: uploadedProject,
+          clip: dummyClip,
+          segments: editableSegments,
+          style: activePreviewStyle,
+        }),
         `${baseName}.json`,
         'application/json;charset=utf-8'
+      );
+    } else if (format === 'ass') {
+      triggerDownloadFile(
+        formatAssCanonical({
+          project: uploadedProject,
+          clip: dummyClip,
+          segments: editableSegments,
+          style: activePreviewStyle,
+        }),
+        `${baseName}.ass`,
+        'text/plain;charset=utf-8'
       );
     }
   };
@@ -491,6 +598,7 @@ export function UploadPage({
     setLocalError(null);
     setStartingAnalysis(true);
     try {
+      await flushPendingCaptionSave();
       uploadManager.dismissBanner();
       await onStartAnalysis(uploadedProject.id, {
         ...config,
@@ -918,34 +1026,62 @@ export function UploadPage({
                   <div className="bg-gradient-to-b from-[#06120C] via-[#091A12] to-[#050A07] p-6 space-y-5">
                     {/* Live Synchronized Caption Teleprompter Overlay for Audio Playback */}
                     <div className="min-h-[84px] rounded-xl bg-[#040A07]/95 border border-[#D4AF37]/35 px-5 py-4 flex flex-col items-center justify-center text-center shadow-inner">
-                      {activeCaptionSegment ? (
+                      {activeCaptionGroup ? (
                         <div className="space-y-1.5">
                           <div className="font-mono text-[10px] uppercase tracking-wider text-[#F5C451]">
-                            Live Synced Caption · {formatTimestamp(activeCaptionSegment.start)} –{' '}
-                            {formatTimestamp(activeCaptionSegment.end)}
+                            Live Synced Caption · {formatTimestamp(activeCaptionGroup.segment.start)} –{' '}
+                            {formatTimestamp(activeCaptionGroup.segment.end)} · {activePreviewStyle.fontFamily}
                           </div>
                           <p
-                            dir={isRtlText(activeCaptionSegment.text) ? 'rtl' : 'ltr'}
-                            className="font-display text-base sm:text-lg font-bold text-white leading-snug"
+                            dir={isRtlText(activeCaptionGroup.group.map((w) => w.word).join(' ')) ? 'rtl' : 'ltr'}
+                            style={{
+                              fontFamily: getCanvasFontStack(
+                                activePreviewStyle.fontFamily,
+                                activeCaptionGroup.group.map((w) => w.word).join(' ')
+                              ),
+                              fontWeight: activePreviewStyle.fontWeight,
+                              fontStyle: activePreviewStyle.italic ? 'italic' : 'normal',
+                              backgroundColor:
+                                activePreviewStyle.backgroundOpacity > 0.04
+                                  ? activePreviewStyle.backgroundColor
+                                  : undefined,
+                              WebkitTextStroke:
+                                activePreviewStyle.strokeWidth > 0
+                                  ? `${Math.min(2, activePreviewStyle.strokeWidth * 0.4)}px ${activePreviewStyle.strokeColor}`
+                                  : undefined,
+                            }}
+                            className="text-base sm:text-lg px-3 py-1 rounded-lg leading-snug inline-block"
                           >
-                            {activeCaptionSegment.words && activeCaptionSegment.words.length > 0
-                              ? activeCaptionSegment.words.map((w) => {
-                                  const isWordActive =
-                                    audioCurrentTime >= w.start - 0.04 && audioCurrentTime <= w.end + 0.08;
-                                  return (
-                                    <span
-                                      key={w.id}
-                                      className={`inline-block mx-1 px-1 rounded transition-all duration-100 ${
-                                        isWordActive
-                                          ? 'bg-[#F5C451] text-[#050A07] scale-105 font-extrabold shadow-sm'
-                                          : 'text-white'
-                                      }`}
-                                    >
-                                      {w.word}
-                                    </span>
-                                  );
-                                })
-                              : activeCaptionSegment.text}
+                            {activeCaptionGroup.group.map((w, idx) => {
+                              const isWordActive =
+                                activePreviewStyle.wordLevelHighlight && idx === activeCaptionGroup.activeIdx;
+                              const label = formatWordCase(w.word, activePreviewStyle);
+                              const needBreak =
+                                idx > 0 && idx % Math.max(1, activePreviewStyle.wordsPerLine || 4) === 0;
+                              return (
+                                <React.Fragment key={w.id || idx}>
+                                  {needBreak && <br />}
+                                  <span
+                                    style={{
+                                      color: isWordActive
+                                        ? activePreviewStyle.highlightColor
+                                        : activePreviewStyle.textColor,
+                                      backgroundColor:
+                                        isWordActive && (activePreviewStyle.activeWordBgOpacity ?? 0) > 0.05
+                                          ? activePreviewStyle.activeWordBgColor
+                                          : isWordActive
+                                            ? 'rgba(245, 196, 81, 0.16)'
+                                            : 'transparent',
+                                    }}
+                                    className={`inline-block mx-1 px-1 rounded transition-transform duration-100 ${
+                                      isWordActive ? 'scale-105 font-extrabold' : ''
+                                    }`}
+                                  >
+                                    {label}
+                                  </span>
+                                </React.Fragment>
+                              );
+                            })}
                           </p>
                         </div>
                       ) : editableSegments.length > 0 ? (
@@ -1196,6 +1332,9 @@ export function UploadPage({
                         controls
                         playsInline
                         preload="metadata"
+                        onPlay={() => setVideoPlaying(true)}
+                        onPause={() => setVideoPlaying(false)}
+                        onEnded={() => setVideoPlaying(false)}
                         onTimeUpdate={(e) => setVideoCurrentTime(e.currentTarget.currentTime)}
                         onError={() => {
                           if (!skipLocalBlob && uploadState.localObjectUrl) {
@@ -1208,31 +1347,59 @@ export function UploadPage({
                         }}
                         className="w-full h-full object-contain"
                       />
-                      {activeCaptionSegment && (
+                      {activeCaptionGroup && (
                         <div className="pointer-events-none absolute inset-x-4 bottom-12 z-20 flex justify-center">
                           <div
-                            dir={isRtlText(activeCaptionSegment.text) ? 'rtl' : 'ltr'}
-                            className="px-4 py-2 rounded-xl bg-black/85 border border-[#D4AF37]/50 text-center shadow-2xl max-w-[92%]"
+                            dir={isRtlText(activeCaptionGroup.group.map((w) => w.word).join(' ')) ? 'rtl' : 'ltr'}
+                            style={{
+                              fontFamily: getCanvasFontStack(
+                                activePreviewStyle.fontFamily,
+                                activeCaptionGroup.group.map((w) => w.word).join(' ')
+                              ),
+                              fontWeight: activePreviewStyle.fontWeight,
+                              fontStyle: activePreviewStyle.italic ? 'italic' : 'normal',
+                              backgroundColor:
+                                activePreviewStyle.backgroundOpacity > 0.04
+                                  ? activePreviewStyle.backgroundColor
+                                  : 'rgba(5, 10, 7, 0.78)',
+                              WebkitTextStroke:
+                                activePreviewStyle.strokeWidth > 0
+                                  ? `${Math.min(2, activePreviewStyle.strokeWidth * 0.35)}px ${activePreviewStyle.strokeColor}`
+                                  : undefined,
+                            }}
+                            className="px-4 py-2 rounded-xl border border-[#D4AF37]/40 text-center shadow-2xl max-w-[92%]"
                           >
-                            <p className="font-display text-sm sm:text-base font-bold text-white leading-snug">
-                              {activeCaptionSegment.words && activeCaptionSegment.words.length > 0
-                                ? activeCaptionSegment.words.map((w) => {
-                                    const isWordActive =
-                                      videoCurrentTime >= w.start - 0.04 && videoCurrentTime <= w.end + 0.08;
-                                    return (
-                                      <span
-                                        key={w.id}
-                                        className={`inline-block mx-0.5 px-1 rounded ${
-                                          isWordActive
-                                            ? 'bg-[#F5C451] text-[#050A07] font-extrabold'
-                                            : 'text-white'
-                                        }`}
-                                      >
-                                        {w.word}
-                                      </span>
-                                    );
-                                  })
-                                : activeCaptionSegment.text}
+                            <p className="text-sm sm:text-base leading-snug">
+                              {activeCaptionGroup.group.map((w, idx) => {
+                                const isWordActive =
+                                  activePreviewStyle.wordLevelHighlight && idx === activeCaptionGroup.activeIdx;
+                                const label = formatWordCase(w.word, activePreviewStyle);
+                                const needBreak =
+                                  idx > 0 && idx % Math.max(1, activePreviewStyle.wordsPerLine || 4) === 0;
+                                return (
+                                  <React.Fragment key={w.id || idx}>
+                                    {needBreak && <br />}
+                                    <span
+                                      style={{
+                                        color: isWordActive
+                                          ? activePreviewStyle.highlightColor
+                                          : activePreviewStyle.textColor,
+                                        backgroundColor:
+                                          isWordActive && (activePreviewStyle.activeWordBgOpacity ?? 0) > 0.05
+                                            ? activePreviewStyle.activeWordBgColor
+                                            : isWordActive
+                                              ? 'rgba(245, 196, 81, 0.18)'
+                                              : 'transparent',
+                                      }}
+                                      className={`inline-block mx-0.5 px-1 rounded ${
+                                        isWordActive ? 'scale-105 font-extrabold' : ''
+                                      }`}
+                                    >
+                                      {label}
+                                    </span>
+                                  </React.Fragment>
+                                );
+                              })}
                             </p>
                           </div>
                         </div>
@@ -1360,12 +1527,32 @@ export function UploadPage({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {(['srt', 'vtt', 'txt', 'json'] as const).map((fmt) => (
+                  {editableSegments.length > 0 && (
+                    <div className="inline-flex items-center rounded-lg bg-[#0E1913] border border-[#D4AF37]/25 overflow-hidden mr-1">
+                      <button
+                        type="button"
+                        onClick={() => void handleNudgeAllSegments(-100)}
+                        title="Shift all caption timings 0.1s earlier"
+                        className="h-8 px-2 font-mono text-[11px] font-semibold text-zinc-200 hover:bg-[#15261D] hover:text-[#F5C451]"
+                      >
+                        -0.1s
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleNudgeAllSegments(100)}
+                        title="Shift all caption timings 0.1s later"
+                        className="h-8 px-2 font-mono text-[11px] font-semibold text-zinc-200 hover:bg-[#15261D] hover:text-[#F5C451] border-l border-[#D4AF37]/20"
+                      >
+                        +0.1s
+                      </button>
+                    </div>
+                  )}
+                  {(['srt', 'vtt', 'txt', 'json', 'ass'] as const).map((fmt) => (
                     <button
                       key={fmt}
                       type="button"
                       disabled={editableSegments.length === 0}
-                      onClick={() => handleDownloadCaptionFormat(fmt)}
+                      onClick={() => void handleDownloadCaptionFormat(fmt)}
                       className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg bg-[#0E1913] hover:bg-[#15261D] border border-[#D4AF37]/30 font-mono text-xs font-semibold text-[#F5C451] disabled:opacity-40"
                     >
                       <Download className="w-3 h-3 text-emerald-400" />.{fmt.toUpperCase()}
@@ -1374,7 +1561,9 @@ export function UploadPage({
                   {onNavigate && (
                     <button
                       type="button"
-                      onClick={() => onNavigate('captions')}
+                      onClick={() => {
+                        void flushPendingCaptionSave().then(() => onNavigate('captions'));
+                      }}
                       className="studio-btn-primary inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-xs font-semibold text-white"
                     >
                       <Sparkles className="w-3.5 h-3.5 text-[#FEF3C7]" />

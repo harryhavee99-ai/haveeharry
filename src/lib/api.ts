@@ -10,11 +10,6 @@ import type {
   SystemCapabilities,
 } from '../../shared/types.ts';
 import {
-  formatAssFromClip,
-  formatJsonFromClip,
-  formatSrtFromSegments,
-  formatTxtFromSegments,
-  formatVttFromSegments,
   getBrowserProjectClip,
   getLocalVideoBlob,
   handleBrowserFallbackRequest,
@@ -24,6 +19,13 @@ import {
   storeBrowserUploadChunk,
   transcribeMediaBlobWithBrowserGemini,
 } from './browserFallback.ts';
+import {
+  formatAssCanonical,
+  formatJsonCanonical,
+  formatSrtCanonical,
+  formatTxtCanonical,
+  formatVttCanonical,
+} from '../../shared/captionSync.ts';
 import {
   getPersistedAiModel,
   isAudioFilenameOrMime,
@@ -898,20 +900,16 @@ export const api = {
     if (isStaticBrowserMode()) {
       const { project, clip } = getBrowserProjectClip(projectId, clipId);
       if (!clip) throw new Error('Clip not found.');
-      const segs =
-        clip.customSegments && clip.customSegments.length > 0
-          ? clip.customSegments
-          : (project?.transcript || []).filter((s) => s.end > clip.startTime && s.start < clip.endTime);
       const textContent =
         format === 'srt'
-          ? formatSrtFromSegments(segs, clip.startTime)
+          ? formatSrtCanonical({ project, clip })
           : format === 'vtt'
-            ? formatVttFromSegments(segs, clip.startTime)
+            ? formatVttCanonical({ project, clip })
             : format === 'txt'
-              ? formatTxtFromSegments(segs, clip.startTime, includeTimestamps)
+              ? formatTxtCanonical({ project, clip, includeTimestamps })
               : format === 'json'
-                ? formatJsonFromClip(project, clip, segs)
-                : formatAssFromClip(clip);
+                ? formatJsonCanonical({ project, clip })
+                : formatAssCanonical({ project, clip });
       const blob = new Blob([textContent], { type: mimeMap[format] });
       const suffix = format === 'txt' ? (includeTimestamps ? '_timestamps' : '_plain') : '';
       const filename = `${fallbackName.replace(/[^a-zA-Z0-9-_]/g, '_') || 'captions'}${suffix}.${format}`;

@@ -28,13 +28,20 @@ import type {
   Mp4ValidationMeta,
   ProjectRecord,
   TranscriptSegment,
-  WordTiming,
 } from '../shared/types.ts';
 import { store } from './store.ts';
 import { logBackendError } from './logger.ts';
 import { getMusicTrackPath, getSfxPath } from './music.ts';
 import { FFMPEG_BIN, FFPROBE_BIN, probeMediaViaFFmpegStderr } from './binaries.ts';
 import { isAudioProject } from '../shared/presets.ts';
+import {
+  formatAssCanonical,
+  formatJsonCanonical,
+  formatSrtCanonical,
+  formatTxtCanonical,
+  formatVttCanonical,
+  getCanonicalClipSegments,
+} from '../shared/captionSync.ts';
 
 /**
  * Resolves the persistent on-disk path of a clip's rendered MP4 file safely.
@@ -388,12 +395,17 @@ function mapFontForLinuxAss(fontFamily: string, sampleText: string): string {
     return fontFamily.includes('Urdu') ? 'Noto Nastaliq Urdu' : 'Noto Sans Arabic';
   }
   if (/[\u0900-\u097F]/.test(sampleText)) {
-    return 'Noto Sans';
+    return isFontCachedOnDisk('Noto Sans Devanagari') ? 'Noto Sans Devanagari' : 'Noto Sans';
   }
   if (isFontCachedOnDisk(fontFamily)) {
     return fontFamily;
   }
   const map: Record<string, string> = {
+    'Fredoka': 'DejaVu Sans',
+    'Luckiest Guy': 'Liberation Sans Narrow',
+    'Lilita One': 'DejaVu Sans',
+    'Baloo 2': 'DejaVu Sans',
+    'Titan One': 'Liberation Sans Narrow',
     'Plus Jakarta Sans': 'DejaVu Sans',
     'Montserrat': 'DejaVu Sans',
     'Poppins': 'DejaVu Sans',
@@ -405,6 +417,7 @@ function mapFontForLinuxAss(fontFamily: string, sampleText: string): string {
     'Space Grotesk': 'Liberation Sans',
     'Sora': 'DejaVu Sans',
     'Rubik': 'DejaVu Sans',
+    'Inter': 'Liberation Sans',
     'Bangers': 'Liberation Sans Narrow',
     'Righteous': 'DejaVu Sans',
     'Playfair Display': 'Liberation Serif',
@@ -418,12 +431,9 @@ function mapFontForLinuxAss(fontFamily: string, sampleText: string): string {
     'Noto Sans': 'Noto Sans',
     'Noto Nastaliq Urdu': 'Noto Nastaliq Urdu',
     'Noto Sans Arabic': 'Noto Sans Arabic',
+    'Noto Sans Devanagari': 'Noto Sans Devanagari',
   };
   return map[fontFamily] || 'DejaVu Sans';
-}
-
-function escapeAssText(text: string): string {
-  return text.replace(/\\/g, '\\\\').replace(/\{/g, '\\{').replace(/\}/g, '\\}').replace(/\r?\n/g, '\\N');
 }
 
 function escapeDrawtext(text: string): string {
@@ -441,79 +451,7 @@ function escapeFilterPath(filePath: string): string {
 }
 
 export function getClipSegments(project: ProjectRecord, clip: ClipRecord): TranscriptSegment[] {
-  if (clip.customSegments && clip.customSegments.length > 0) {
-    return clip.customSegments;
-  }
-  const overlapping = (project.transcript || []).filter(
-    (seg) => seg.end > clip.startTime && seg.start < clip.endTime
-  );
-  if (overlapping.length > 0) {
-    return overlapping;
-  }
-  // Fallback: if project has transcript segments (or hook candidate dialogue) whose timestamps were relative or slightly outside
-  if (project.transcript && project.transcript.length > 0) {
-    const clipDur = Math.max(1, clip.endTime - clip.startTime);
-    const firstSeg = project.transcript[0];
-    const lastSeg = project.transcript[project.transcript.length - 1];
-    const totalSpan = Math.max(1, lastSeg.end - firstSeg.start);
-    return project.transcript.map((seg) => {
-      const relStart = clip.startTime + ((seg.start - firstSeg.start) / totalSpan) * clipDur;
-      const relEnd = clip.startTime + ((seg.end - firstSeg.start) / totalSpan) * clipDur;
-      return {
-        ...seg,
-        start: Number(relStart.toFixed(3)),
-        end: Number(Math.max(relStart + 0.25, relEnd).toFixed(3)),
-      };
-    });
-  }
-  if (clip.openingDialogue && clip.openingDialogue.trim()) {
-    const text = clip.openingDialogue.trim();
-    return [
-      {
-        id: `${clip.id}_fallback_seg`,
-        start: clip.startTime,
-        end: clip.endTime,
-        speaker: 'Speaker 1',
-        text,
-        words: [],
-        chunkIndex: 0,
-      },
-    ];
-  }
-  return [];
-}
-
-function formatWordCase(raw: string, style: CaptionStyleConfig): string {
-  const mode = style.textTransform || (style.uppercase ? 'uppercase' : 'none');
-  if (mode === 'uppercase' || style.uppercase) return raw.toUpperCase();
-  if (mode === 'lowercase') return raw.toLowerCase();
-  if (mode === 'capitalize') {
-    return raw.charAt(0).toUpperCase() + raw.slice(1).toLowerCase();
-  }
-  return raw;
-}
-
-function hexToAssBgrOnly(hex: string): string {
-  const clean = (hex || '#FFFFFF').replace('#', '').trim();
-  const full =
-    clean.length === 3
-      ? clean
-          .split('')
-          .map((c) => c + c)
-          .join('')
-      : clean.padEnd(6, '0').slice(0, 6);
-  const r = full.slice(0, 2).toUpperCase();
-  const g = full.slice(2, 4).toUpperCase();
-  const b = full.slice(4, 6).toUpperCase();
-  return `&H${b}${g}${r}&`;
-}
-
-function opacityToAssAlphaHex(opacity = 1): string {
-  const byte = Math.round((1 - Math.max(0, Math.min(1, opacity))) * 255)
-    .toString(16)
-    .padStart(2, '0')
-    .toUpperCase();
-  return `&H${byte}&`;
+  return getCanonicalClipSegments(project, clip);
 }
 
 /**
@@ -531,404 +469,26 @@ export function generateAssSubtitles(
   outWidth: number,
   outHeight: number
 ): string {
-  const style: CaptionStyleConfig = clip.captionStyle;
   const segments = getClipSegments(project, clip);
   const allText = segments.map((s) => s.text).join(' ');
-  const assFont = mapFontForLinuxAss(style.fontFamily, allText);
-
-  // Orientation-aware studio font scaling (1:1 match with ClipPreviewPlayer.tsx wysiwygMetrics)
-  const isLandscape = outWidth > outHeight;
-  const scaleFactor = Math.min(outWidth, outHeight) / 720;
-  const orientationMultiplier = isLandscape ? 1.02 : 1.18;
-  const assFontSize = Math.max(18, Math.round(style.fontSize * scaleFactor * orientationMultiplier));
-
-  // ASS alignment: 1-3 bottom, 4-6 middle, 7-9 top
-  const rowBase = style.position === 'top' ? 7 : style.position === 'middle' ? 4 : 1;
-  const colOffset = style.alignment === 'left' ? 0 : style.alignment === 'right' ? 2 : 1;
-  const alignment = rowBase + colOffset;
-
-  const textAlpha = Math.max(0, Math.min(1, style.textOpacity ?? 1));
-  const highlightAlpha = Math.max(0, Math.min(1, style.highlightOpacity ?? 1));
-  const strokeAlpha = Math.max(0, Math.min(1, style.strokeOpacity ?? 1));
-  const shadowAlpha = Math.max(0, Math.min(1, style.shadowOpacity ?? 0.85));
-  const glowAlpha = Math.max(0, Math.min(1, style.glowOpacity ?? 0.9));
-
-  const primaryCol = hexToAssColor(style.textColor, textAlpha);
-  const highlightCol = hexToAssColor(style.highlightColor, highlightAlpha);
-  const glowCol = hexToAssColor(style.highlightColor, glowAlpha);
-  const hasBox = (style.backgroundOpacity ?? 0) > 0.03;
-  const boxCol = hexToAssColor(style.backgroundColor || '#000000', style.backgroundOpacity ?? 0.65);
-
-  const hasStroke = (style.strokeWidth ?? 0) > 0 && strokeAlpha > 0.01;
-  const strokeCol = hexToAssColor(style.strokeColor || '#000000', hasStroke ? strokeAlpha : 0);
-  const shadowHex = style.shadowColor || '#000000';
-  const shadowCol = hexToAssColor(shadowHex, style.shadow && shadowAlpha > 0.01 ? shadowAlpha : 0);
-
-  const strokeWidthAss = hasStroke
-    ? Number(Math.max(0.6, style.strokeWidth * scaleFactor * 0.85).toFixed(1))
-    : 0;
-  const boxOutlineAss = Number(
-    Math.max(5, ((style.backgroundPadding ?? 10) * 0.85 + (style.strokeWidth ?? 0) * 0.35) * scaleFactor).toFixed(1)
-  );
-  const shadowBase = style.shadowBlur !== undefined ? Math.max(0.8, style.shadowBlur * 0.22) : 2.2;
-  const shadowDepth = style.shadow && shadowAlpha > 0.01 ? Number((shadowBase * scaleFactor).toFixed(1)) : 0;
-  const boldFlag = style.fontWeight >= 600 ? -1 : 0;
-  const italicFlag = style.italic ? -1 : 0;
-  const rawSpacing = style.letterSpacing !== undefined ? style.letterSpacing : style.uppercase ? 0.8 : 0;
-  const letterSpacing = Number((rawSpacing * scaleFactor).toFixed(1));
-
-  const marginHPercent = isLandscape ? 0.075 : 0.06;
-  const marginH = Math.round(outWidth * marginHPercent);
-
-  // Compute exact (posX, posY) matching ClipPreviewPlayer.tsx CSS layout 1:1
-  const horizPct = Math.max(8, Math.min(92, style.horizontalOffset ?? 50));
-  const isCustomHoriz = Math.abs(horizPct - 50) > 0.5;
-  const posX =
-    style.alignment === 'left' && !isCustomHoriz
-      ? marginH
-      : style.alignment === 'right' && !isCustomHoriz
-        ? outWidth - marginH
-        : Math.round((horizPct / 100) * outWidth);
-
-  let posY: number;
-  let marginV: number;
-  if (style.position === 'top') {
-    const topPct = Math.max(3, Math.min(85, style.verticalOffset));
-    posY = Math.round((topPct / 100) * outHeight);
-    marginV = posY;
-  } else if (style.position === 'middle') {
-    const midPct = Math.max(10, Math.min(90, style.verticalOffset));
-    posY = Math.round((midPct / 100) * outHeight);
-    marginV = 20;
-  } else {
-    const bottomPct = Math.max(3, Math.min(85, 100 - style.verticalOffset));
-    posY = Math.round(((100 - bottomPct) / 100) * outHeight);
-    marginV = Math.round((bottomPct / 100) * outHeight);
-  }
-
-  const posTag = `\\an${alignment}\\pos(${posX},${posY})`;
-
-  const header = [
-    '[Script Info]',
-    'ScriptType: v4.00+',
-    `PlayResX: ${outWidth}`,
-    `PlayResY: ${outHeight}`,
-    'ScaledBorderAndShadow: yes',
-    'WrapStyle: 2',
-    '',
-    '[V4+ Styles]',
-    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-    `Style: BoxBg,${assFont},${assFontSize},&HFF000000,&HFF000000,${boxCol},${boxCol},${boldFlag},${italicFlag},0,0,100,100,${letterSpacing},0,3,${boxOutlineAss},0,${alignment},${marginH},${marginH},${marginV},1`,
-    `Style: Default,${assFont},${assFontSize},${primaryCol},${highlightCol},${strokeCol},${shadowCol},${boldFlag},${italicFlag},0,0,100,100,${letterSpacing},0,1,${strokeWidthAss},${shadowDepth},${alignment},${marginH},${marginH},${marginV},1`,
-    '',
-    '[Events]',
-    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
-  ];
-
-  // Combine user timingOffsetMs with perceptual vocal onset lead-in (default 35ms earlier so active word locks to voice plosive)
-  const leadInSec = (style.wordLeadInMs ?? 35) / 1000;
-  const offsetSec = (style.timingOffsetMs || 0) / 1000 - leadInSec;
-  const effectiveWordsPerLine = Math.max(1, Math.min(12, style.wordsPerLine || 4));
-  const wordsPerGroup = Math.max(1, Math.min(18, effectiveWordsPerLine * style.maxLines));
-  const speed = Math.max(0.4, Math.min(2.5, style.animationSpeed ?? 1.0));
-  const waveAmp = Math.max(2, Math.min(20, style.waveAmplitude ?? 7));
-  const activeScalePct = Math.round(Math.max(100, Math.min(140, (style.activeWordScale ?? 1.1) * 100)));
-  const glowBlur = Number(
-    Math.max(1.2, Math.min(7.5, ((style.glowIntensity ?? 14) / 6) * scaleFactor * Math.max(0.2, glowAlpha))).toFixed(1)
-  );
-  const hasActivePill = (style.activeWordBgOpacity ?? 0) > 0.04 && Boolean(style.activeWordBgColor);
-  const activePillBgr = hexToAssBgrOnly(style.activeWordBgColor || '#10B981');
-  const activePillAlphaHex = opacityToAssAlphaHex(style.activeWordBgOpacity ?? 0.9);
-  const activePillBord = Number(Math.max(4.5, (5.5 + (style.strokeWidth ?? 0) * 0.35) * scaleFactor).toFixed(1));
-  const extraWordSpaces = (style.wordSpacing ?? 4) >= 9 ? '  ' : ' ';
-
-  const lines: string[] = [];
-
-  for (const seg of segments) {
-    const words: WordTiming[] = seg.words.length
-      ? seg.words
-      : [{ id: seg.id, word: seg.text, start: seg.start, end: seg.end }];
-
-    // Group words into concise readable chunks matching live preview 1:1
-    for (let i = 0; i < words.length; i += wordsPerGroup) {
-      const group = words.slice(i, i + wordsPerGroup);
-      if (group.length === 0) continue;
-
-      const grpStart = Math.max(0, group[0].start - clip.startTime + offsetSec);
-      const grpEnd = Math.min(
-        clip.duration,
-        Math.max(grpStart + 0.14, group[group.length - 1].end - clip.startTime + offsetSec)
-      );
-      if (grpEnd <= 0 || grpStart >= clip.duration) continue;
-
-      if (style.wordLevelHighlight) {
-        // Emit synchronized events per active word inside this chunk
-        for (let activeIdx = 0; activeIdx < group.length; activeIdx++) {
-          const w = group[activeIdx];
-          const wStart = Math.max(0, w.start - clip.startTime + offsetSec);
-          const wEnd = Math.min(
-            clip.duration,
-            Math.max(
-              wStart + 0.05,
-              (activeIdx === group.length - 1 ? group[activeIdx].end : group[activeIdx + 1].start) -
-                clip.startTime +
-                offsetSec
-            )
-          );
-          if (wEnd <= 0 || wStart >= clip.duration) continue;
-
-          const baseBlur = '\\blur0.4';
-          const fadeMs = Math.round(90 / speed);
-          const fadeTag =
-            style.animation === 'fade' || style.animation === 'slide'
-              ? activeIdx === 0
-                ? `\\fad(${fadeMs},0)`
-                : activeIdx === group.length - 1
-                  ? `\\fad(0,${fadeMs})`
-                  : ''
-              : '';
-          const linePrefix = `{${posTag}${fadeTag}${baseBlur}}`;
-
-          const animDur1 = Math.max(40, Math.round(110 / speed));
-          const animDur2 = Math.max(80, Math.round(220 / speed));
-          const waveTilt = Math.max(2, Math.min(9, Math.round(waveAmp * 0.55)));
-          const waveScaleHi = Math.min(138, activeScalePct + Math.round(waveAmp * 0.9));
-
-          const getActiveGeometryTransform = () => {
-            if (style.animation === 'wave') {
-              return `\\fscx${activeScalePct}\\fscy${waveScaleHi}\\frz${waveTilt}\\t(0,${animDur1},\\fscy${Math.max(96, activeScalePct - 4)}\\frz-${waveTilt})\\t(${animDur1},${animDur2},\\fscy${activeScalePct}\\frz0)`;
-            }
-            if (style.animation === 'bounce') {
-              const bounceY = Math.min(142, activeScalePct + Math.round(waveAmp * 1.4));
-              return `\\fscx${activeScalePct}\\fscy${bounceY}\\t(0,${animDur1},\\fscx${Math.max(102, activeScalePct - 4)}\\fscy${Math.max(102, activeScalePct - 4)})`;
-            }
-            if (style.animation === 'shake') {
-              const shakeDeg = Math.max(2, Math.min(8, Math.round(waveAmp * 0.5)));
-              const s1 = Math.max(25, Math.round(45 / speed));
-              const s2 = s1 * 2;
-              const s3 = s1 * 3;
-              return `\\fscx${activeScalePct}\\fscy${activeScalePct}\\frz${shakeDeg}\\t(0,${s1},\\frz-${shakeDeg})\\t(${s1},${s2},\\frz${Math.round(shakeDeg * 0.6)})\\t(${s2},${s3},\\frz0)`;
-            }
-            if (style.animation === 'neon_pulse' || style.animation === 'glow') {
-              const pulseScale = style.animation === 'neon_pulse' ? Math.max(108, activeScalePct) : activeScalePct;
-              return `\\fscx${pulseScale}\\fscy${pulseScale}\\t(0,${animDur1},\\fscx104\\fscy104)`;
-            }
-            if (style.animation === 'flip') {
-              return `\\frx70\\fscx${activeScalePct}\\fscy${activeScalePct}\\t(0,${animDur1},\\frx0)`;
-            }
-            if (style.animation === 'pop') {
-              const popPeak = Math.min(140, activeScalePct + 6);
-              return `\\fscx${popPeak}\\fscy${popPeak}\\t(0,${animDur1},\\fscx${activeScalePct}\\fscy${activeScalePct})`;
-            }
-            if (style.animation === 'karaoke' || style.animation === 'typewriter') {
-              return `\\fscx${activeScalePct}\\fscy${activeScalePct}`;
-            }
-            return '';
-          };
-
-          const activeGeom = getActiveGeometryTransform();
-
-          // Layer 0: Backdrop Box (`Style: BoxBg`, BorderStyle 3) when backgroundOpacity > 0.03
-          if (hasBox) {
-            const boxTokens = group.map((token, idx) => {
-              const rawWord = formatWordCase(token.word, style);
-              const safeWord = escapeAssText(rawWord);
-              const lineBreak = idx > 0 && idx % effectiveWordsPerLine === 0 ? '\\N' : idx > 0 ? extraWordSpaces : '';
-              if (style.animation === 'typewriter' && idx > activeIdx) {
-                return `${lineBreak}{\\alpha&HFF&}${safeWord}{\\1a&HFF&\\3a${opacityToAssAlphaHex(style.backgroundOpacity ?? 0.65)}\\4a${opacityToAssAlphaHex(style.backgroundOpacity ?? 0.65)}}`;
-              }
-              return `${lineBreak}${safeWord}`;
-            });
-            lines.push(
-              `Dialogue: 0,${formatAssTime(wStart)},${formatAssTime(wEnd)},BoxBg,,0,0,0,,{${posTag}${fadeTag}}${boxTokens.join('')}`
-            );
-          }
-
-          // Layer 1: Active-Word Background Pill when activeWordBgOpacity > 0.04
-          if (hasActivePill) {
-            const pillTokens = group.map((token, idx) => {
-              const rawWord = formatWordCase(token.word, style);
-              const safeWord = escapeAssText(rawWord);
-              const lineBreak = idx > 0 && idx % effectiveWordsPerLine === 0 ? '\\N' : idx > 0 ? extraWordSpaces : '';
-              if (idx === activeIdx) {
-                return `${lineBreak}{\\1a${activePillAlphaHex}\\3a${activePillAlphaHex}\\4a&HFF&\\c${activePillBgr}\\3c${activePillBgr}\\bord${activePillBord}\\shad0\\blur0.6${activeGeom}}${safeWord}{\\1a&HFF&\\3a&HFF&\\4a&HFF&\\bord${strokeWidthAss}\\fscx100\\fscy100\\frz0\\frx0}`;
-              }
-              return `${lineBreak}{\\1a&HFF&\\3a&HFF&\\4a&HFF&}${safeWord}`;
-            });
-            lines.push(
-              `Dialogue: 1,${formatAssTime(wStart)},${formatAssTime(wEnd)},Default,,0,0,0,,{${posTag}${fadeTag}\\1a&HFF&\\3a&HFF&\\4a&HFF&}${pillTokens.join('')}`
-            );
-          }
-
-          // Layer 2: Foreground Crisp Stroked & Shadowed Text + Word Highlight + Animations
-          const formattedTokens = group.map((token, idx) => {
-            const rawWord = formatWordCase(token.word, style);
-            const safeWord = escapeAssText(rawWord);
-            const lineBreak = idx > 0 && idx % effectiveWordsPerLine === 0 ? '\\N' : idx > 0 ? extraWordSpaces : '';
-
-            // Typewriter mode: hide words that haven't been spoken yet
-            if (style.animation === 'typewriter' && idx > activeIdx) {
-              return `${lineBreak}{\\alpha&HFF&}${safeWord}{\\1a${opacityToAssAlphaHex(textAlpha)}\\3a${opacityToAssAlphaHex(hasStroke ? strokeAlpha : 0)}\\4a${opacityToAssAlphaHex(style.shadow ? shadowAlpha : 0)}}`;
-            }
-
-            if (idx === activeIdx) {
-              if (style.animation === 'neon_pulse' || style.animation === 'glow') {
-                return `${lineBreak}{\\c${highlightCol}\\3c${glowCol}\\blur${glowBlur}${activeGeom}}${safeWord}{\\c${primaryCol}\\3c${strokeCol}\\blur0.4\\fscx100\\fscy100\\frz0\\frx0}`;
-              }
-              return `${lineBreak}{\\c${highlightCol}${activeGeom}}${safeWord}{\\c${primaryCol}\\fscx100\\fscy100\\frz0\\frx0}`;
-            }
-
-            // In Wave mode, neighboring words gently ripple with phase offset
-            if (style.animation === 'wave') {
-              const phaseTilt =
-                (idx + activeIdx) % 2 === 0
-                  ? Math.max(1, Math.round(waveTilt * 0.45))
-                  : -Math.max(1, Math.round(waveTilt * 0.45));
-              return `${lineBreak}{\\frz${phaseTilt}\\t(0,${animDur2},\\frz${-phaseTilt})}${safeWord}{\\frz0}`;
-            }
-
-            // In Karaoke mode, keep already-spoken words warmly illuminated
-            if (style.animation === 'karaoke' && idx < activeIdx) {
-              return `${lineBreak}{\\c${highlightCol}}${safeWord}{\\c${primaryCol}}`;
-            }
-
-            return `${lineBreak}${safeWord}`;
-          });
-
-          lines.push(
-            `Dialogue: 2,${formatAssTime(wStart)},${formatAssTime(wEnd)},Default,,0,0,0,,${linePrefix}${formattedTokens.join('')}`
-          );
-        }
-      } else {
-        const formattedTokens = group.map((token, idx) => {
-          const rawWord = formatWordCase(token.word, style);
-          const safeWord = escapeAssText(rawWord);
-          const lineBreak = idx > 0 && idx % effectiveWordsPerLine === 0 ? '\\N' : idx > 0 ? extraWordSpaces : '';
-          return `${lineBreak}${safeWord}`;
-        });
-        if (hasBox) {
-          lines.push(
-            `Dialogue: 0,${formatAssTime(grpStart)},${formatAssTime(grpEnd)},BoxBg,,0,0,0,,{${posTag}}${formattedTokens.join('')}`
-          );
-        }
-        const animTag =
-          style.animation === 'fade' || style.animation === 'slide'
-            ? `{${posTag}\\fad(120,120)\\blur0.4}`
-            : style.animation === 'pop' || style.animation === 'bounce'
-              ? `{${posTag}\\fscx95\\fscy95\\t(0,110,\\fscx100\\fscy100)\\blur0.4}`
-              : style.animation === 'wave'
-                ? `{${posTag}\\frz2\\t(0,180,\\frz-2)\\t(180,360,\\frz0)\\blur0.4}`
-                : `{${posTag}\\blur0.4}`;
-        lines.push(
-          `Dialogue: 2,${formatAssTime(grpStart)},${formatAssTime(grpEnd)},Default,,0,0,0,,${animTag}${formattedTokens.join('')}`
-        );
-      }
-    }
-  }
-
-  return [...header, ...lines, ''].join('\n');
+  const assFont = mapFontForLinuxAss(clip.captionStyle.fontFamily, allText);
+  return formatAssCanonical({
+    project,
+    clip,
+    segments,
+    style: clip.captionStyle,
+    outWidth,
+    outHeight,
+    resolvedFontName: assFont,
+  });
 }
 
 export function generateSrtSubtitles(project: ProjectRecord, clip: ClipRecord): string {
-  const segments = getClipSegments(project, clip);
-  const style = clip.captionStyle;
-  const leadInSec = (style.wordLeadInMs ?? 35) / 1000;
-  const offsetSec = (style.timingOffsetMs || 0) / 1000 - leadInSec;
-  const effectiveWordsPerLine = Math.max(1, Math.min(12, style.wordsPerLine || 4));
-  const wordsPerGroup = Math.max(1, Math.min(18, effectiveWordsPerLine * (style.maxLines || 2)));
-  const clipDur = Math.max(1, clip.endTime - clip.startTime);
-
-  const blocks: string[] = [];
-  let index = 1;
-
-  for (const seg of segments) {
-    if (seg.words && seg.words.length > 0) {
-      for (let i = 0; i < seg.words.length; i += wordsPerGroup) {
-        const group = seg.words.slice(i, i + wordsPerGroup);
-        if (group.length === 0) continue;
-        const start = Math.max(0, group[0].start - clip.startTime + offsetSec);
-        const end = Math.min(
-          clipDur,
-          Math.max(start + 0.18, group[group.length - 1].end - clip.startTime + offsetSec)
-        );
-        if (end <= 0 || start >= clipDur) continue;
-        const lines: string[] = [];
-        for (let k = 0; k < group.length; k += effectiveWordsPerLine) {
-          const lineTokens = group
-            .slice(k, k + effectiveWordsPerLine)
-            .map((w) => formatWordCase(w.word, style));
-          lines.push(lineTokens.join(' '));
-        }
-        blocks.push(`${index}\n${formatSrtTime(start)} --> ${formatSrtTime(end)}\n${lines.join('\n')}\n`);
-        index++;
-      }
-    } else {
-      const start = Math.max(0, seg.start - clip.startTime + offsetSec);
-      const end = Math.min(clipDur, Math.max(start + 0.2, seg.end - clip.startTime + offsetSec));
-      if (end <= 0 || start >= clipDur) continue;
-      const formattedText = seg.text
-        .trim()
-        .split(/\s+/)
-        .map((w) => formatWordCase(w, style))
-        .join(' ');
-      blocks.push(`${index}\n${formatSrtTime(start)} --> ${formatSrtTime(end)}\n${formattedText}\n`);
-      index++;
-    }
-  }
-  return blocks.join('\n');
+  return formatSrtCanonical({ project, clip });
 }
 
 export function generateVttSubtitles(project: ProjectRecord, clip: ClipRecord): string {
-  const segments = getClipSegments(project, clip);
-  const style = clip.captionStyle;
-  const leadInSec = (style.wordLeadInMs ?? 35) / 1000;
-  const offsetSec = (style.timingOffsetMs || 0) / 1000 - leadInSec;
-  const effectiveWordsPerLine = Math.max(1, Math.min(12, style.wordsPerLine || 4));
-  const wordsPerGroup = Math.max(1, Math.min(18, effectiveWordsPerLine * (style.maxLines || 2)));
-  const clipDur = Math.max(1, clip.endTime - clip.startTime);
-
-  const blocks: string[] = ['WEBVTT\n'];
-
-  for (const seg of segments) {
-    if (seg.words && seg.words.length > 0) {
-      for (let i = 0; i < seg.words.length; i += wordsPerGroup) {
-        const group = seg.words.slice(i, i + wordsPerGroup);
-        if (group.length === 0) continue;
-        const start = Math.max(0, group[0].start - clip.startTime + offsetSec);
-        const end = Math.min(
-          clipDur,
-          Math.max(start + 0.18, group[group.length - 1].end - clip.startTime + offsetSec)
-        );
-        if (end <= 0 || start >= clipDur) continue;
-        const lines: string[] = [];
-        for (let k = 0; k < group.length; k += effectiveWordsPerLine) {
-          const lineTokens = group
-            .slice(k, k + effectiveWordsPerLine)
-            .map((w) => formatWordCase(w.word, style));
-          lines.push(lineTokens.join(' '));
-        }
-        blocks.push(`${formatVttTime(start)} --> ${formatVttTime(end)}\n${lines.join('\n')}\n`);
-      }
-    } else {
-      const start = Math.max(0, seg.start - clip.startTime + offsetSec);
-      const end = Math.min(clipDur, Math.max(start + 0.2, seg.end - clip.startTime + offsetSec));
-      if (end <= 0 || start >= clipDur) continue;
-      const formattedText = seg.text
-        .trim()
-        .split(/\s+/)
-        .map((w) => formatWordCase(w, style))
-        .join(' ');
-      blocks.push(`${formatVttTime(start)} --> ${formatVttTime(end)}\n${formattedText}\n`);
-    }
-  }
-  return blocks.join('\n');
-}
-
-function formatReadableTimestamp(sec: number): string {
-  const safe = Math.max(0, sec);
-  const mins = Math.floor(safe / 60);
-  const secs = (safe % 60).toFixed(2).padStart(5, '0');
-  return `${String(mins).padStart(2, '0')}:${secs}`;
+  return formatVttCanonical({ project, clip });
 }
 
 export function generateTxtTranscript(
@@ -936,79 +496,11 @@ export function generateTxtTranscript(
   clip: ClipRecord,
   includeTimestamps = true
 ): string {
-  const segments = getClipSegments(project, clip);
-  const style = clip.captionStyle;
-  const leadInSec = (style.wordLeadInMs ?? 35) / 1000;
-  const offsetSec = (style.timingOffsetMs || 0) / 1000 - leadInSec;
-  const clipDur = Math.max(1, clip.endTime - clip.startTime);
-
-  const lines: string[] = [];
-  for (const seg of segments) {
-    const start = Math.max(0, seg.start - clip.startTime + offsetSec);
-    const end = Math.min(clipDur, Math.max(start + 0.15, seg.end - clip.startTime + offsetSec));
-    if (end <= 0 || start >= clipDur) continue;
-    const text = seg.text.trim();
-    if (!text) continue;
-    if (includeTimestamps) {
-      lines.push(`[${formatReadableTimestamp(start)} - ${formatReadableTimestamp(end)}] ${text}`);
-    } else {
-      lines.push(text);
-    }
-  }
-  return lines.join('\n') + (lines.length > 0 ? '\n' : '');
+  return formatTxtCanonical({ project, clip, includeTimestamps });
 }
 
 export function generateJsonTranscript(project: ProjectRecord, clip: ClipRecord): string {
-  const segments = getClipSegments(project, clip);
-  const style = clip.captionStyle;
-  const leadInSec = (style.wordLeadInMs ?? 35) / 1000;
-  const offsetSec = (style.timingOffsetMs || 0) / 1000 - leadInSec;
-  const clipDur = Math.max(1, clip.endTime - clip.startTime);
-
-  const exportedSegments = segments
-    .map((seg, idx) => {
-      const startTime = Number(Math.max(0, seg.start - clip.startTime + offsetSec).toFixed(3));
-      const endTime = Number(
-        Math.min(clipDur, Math.max(startTime + 0.1, seg.end - clip.startTime + offsetSec)).toFixed(3)
-      );
-      const words = (seg.words || []).map((w) => ({
-        word: w.word,
-        startTime: Number(Math.max(0, w.start - clip.startTime + offsetSec).toFixed(3)),
-        endTime: Number(
-          Math.min(clipDur, Math.max(0, w.end - clip.startTime + offsetSec)).toFixed(3)
-        ),
-      }));
-      return {
-        index: idx + 1,
-        id: seg.id,
-        startTime,
-        endTime,
-        duration: Number(Math.max(0.05, endTime - startTime).toFixed(3)),
-        text: seg.text.trim(),
-        speaker: seg.speaker || 'Speaker 1',
-        words,
-      };
-    })
-    .filter((s) => s.text.length > 0 && s.endTime > 0 && s.startTime < clipDur);
-
-  const payload = {
-    projectId: project.id,
-    projectName: project.name,
-    mediaType: project.mediaType || (isAudioProject(project) ? 'audio' : 'video'),
-    language: project.detectedLanguage || project.analysisConfig?.language || 'auto',
-    clipId: clip.id,
-    clipTitle: clip.title,
-    clipStartTime: Number(clip.startTime.toFixed(3)),
-    clipEndTime: Number(clip.endTime.toFixed(3)),
-    clipDuration: Number(clipDur.toFixed(3)),
-    timingOffsetMs: style.timingOffsetMs || 0,
-    segmentCount: exportedSegments.length,
-    wordCount: exportedSegments.reduce((sum, s) => sum + s.words.length, 0),
-    exportedAt: new Date().toISOString(),
-    captions: exportedSegments,
-  };
-
-  return JSON.stringify(payload, null, 2);
+  return formatJsonCanonical({ project, clip });
 }
 
 /**
@@ -1268,6 +760,9 @@ export async function renderChromaCaptionsMp4(params: {
   }
 
   await ensureCaptionFontCached(chromaClip.captionStyle.fontFamily);
+  if (/[\u0900-\u097F]/.test(segments.map((s) => s.text).join(' '))) {
+    await ensureCaptionFontCached('Noto Sans Devanagari');
+  }
   fs.mkdirSync(FONTS_DIR, { recursive: true });
   const assContent = generateAssSubtitles(project, chromaClip, outW, outH);
   fs.writeFileSync(assPath, assContent, 'utf-8');
@@ -1633,6 +1128,10 @@ export async function renderClipWithFFmpeg(params: {
   // 4. Synchronized High-End ASS Captions Burn-in (with cached Google Font .ttf files via fontsdir)
   if (options.embedCaptions && clip.captionStyle.enabled) {
     await ensureCaptionFontCached(clip.captionStyle.fontFamily);
+    const clipSegs = getClipSegments(project, clip);
+    if (/[\u0900-\u097F]/.test(clipSegs.map((s) => s.text).join(' '))) {
+      await ensureCaptionFontCached('Noto Sans Devanagari');
+    }
     fs.mkdirSync(FONTS_DIR, { recursive: true });
     const assContent = generateAssSubtitles(project, clip, outW, outH);
     fs.writeFileSync(assPath, assContent, 'utf-8');
