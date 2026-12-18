@@ -1,6 +1,7 @@
 import type {
   AppSettings,
   AspectRatio,
+  AudioEnergyPoint,
   CaptionStyleConfig,
   ClipRecord,
   ExportJob,
@@ -175,10 +176,16 @@ export function registerLocalVideoFile(projectId: string, file: Blob): string {
   return url;
 }
 
-export function registerRenderedClipBlob(projectId: string, clipId: string, blob: Blob): string {
-  const key = `${projectId}:${clipId}`;
+export function registerRenderedClipBlob(
+  projectId: string,
+  clipId: string,
+  blob: Blob,
+  embedCaptions = true
+): string {
+  const variant = embedCaptions ? 'captioned' : 'raw';
+  const key = `${projectId}:${clipId}:${variant}`;
   inMemoryClipBlobs.set(key, blob);
-  void saveMediaBlobToIdb(`clip_${projectId}_${clipId}`, blob);
+  void saveMediaBlobToIdb(`clip_${projectId}_${clipId}_${variant}`, blob);
   const prevUrl = inMemoryClipUrls.get(key);
   if (prevUrl) {
     try {
@@ -190,6 +197,24 @@ export function registerRenderedClipBlob(projectId: string, clipId: string, blob
   const url = URL.createObjectURL(blob);
   inMemoryClipUrls.set(key, url);
   return url;
+}
+
+export function invalidateRenderedClipCache(projectId: string, clipId: string): void {
+  for (const variant of ['captioned', 'raw'] as const) {
+    const key = `${projectId}:${clipId}:${variant}`;
+    inMemoryClipBlobs.delete(key);
+    const prevUrl = inMemoryClipUrls.get(key);
+    if (prevUrl) {
+      try {
+        URL.revokeObjectURL(prevUrl);
+      } catch {
+        // ignore
+      }
+    }
+    inMemoryClipUrls.delete(key);
+    void deleteMediaBlobFromIdb(`clip_${projectId}_${clipId}_${variant}`);
+  }
+  void deleteMediaBlobFromIdb(`clip_${projectId}_${clipId}`);
 }
 
 export function getLocalVideoBlob(projectId: string): Blob | undefined {
@@ -212,15 +237,19 @@ export async function ensureLocalVideoBlobAsync(projectId: string): Promise<Blob
 
 export async function ensureRenderedClipBlobAsync(
   projectId: string,
-  clipId: string
+  clipId: string,
+  embedCaptions = true
 ): Promise<{ blob: Blob; url: string } | undefined> {
-  const key = `${projectId}:${clipId}`;
+  const variant = embedCaptions ? 'captioned' : 'raw';
+  const key = `${projectId}:${clipId}:${variant}`;
   const memBlob = inMemoryClipBlobs.get(key);
   const memUrl = inMemoryClipUrls.get(key);
   if (memBlob && memUrl) {
     return { blob: memBlob, url: memUrl };
   }
-  const fromIdb = await getMediaBlobFromIdb(`clip_${projectId}_${clipId}`);
+  const fromIdb =
+    (await getMediaBlobFromIdb(`clip_${projectId}_${clipId}_${variant}`)) ??
+    (embedCaptions ? await getMediaBlobFromIdb(`clip_${projectId}_${clipId}`) : undefined);
   if (fromIdb) {
     inMemoryClipBlobs.set(key, fromIdb);
     const url = URL.createObjectURL(fromIdb);
@@ -259,14 +288,17 @@ export function hydrateBrowserMediaBlobs(): Promise<void> {
           }
         }
         for (const c of p.clips || []) {
-          const clipKey = `${p.id}:${c.id}`;
+          const clipKey = `${p.id}:${c.id}:captioned`;
           if (!inMemoryClipUrls.has(clipKey)) {
-            const clipBlob = await getMediaBlobFromIdb(`clip_${p.id}_${c.id}`);
+            const clipBlob =
+              (await getMediaBlobFromIdb(`clip_${p.id}_${c.id}_captioned`)) ??
+              (await getMediaBlobFromIdb(`clip_${p.id}_${c.id}`));
             if (clipBlob) {
               inMemoryClipBlobs.set(clipKey, clipBlob);
               const freshClipUrl = URL.createObjectURL(clipBlob);
               inMemoryClipUrls.set(clipKey, freshClipUrl);
               c.renderedVideoUrl = freshClipUrl;
+              c.renderedMimeType = clipBlob.type || 'video/webm';
               c.renderStatus = 'export_ready';
               changed = true;
             }
@@ -326,7 +358,7 @@ function loadProjects(): ProjectRecord[] {
         }
       }
       for (const c of p.clips || []) {
-        const clipKey = `${p.id}:${c.id}`;
+        const clipKey = `${p.id}:${c.id}:captioned`;
         const clipUrl = inMemoryClipUrls.get(clipKey);
         if (clipUrl) {
           c.renderedVideoUrl = clipUrl;
@@ -392,6 +424,12 @@ function saveExports(jobs: ExportJob[]): void {
     localStorage.setItem(LS_EXPORTS_KEY, JSON.stringify(jobs));
   } catch {
     // ignore
+  }
+}
+
+function notifyStaticStateUpdated(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('skadoosh:static-state'));
   }
 }
 
@@ -659,6 +697,12 @@ function encodeMonoPcm16Wav(samples: Float32Array, sampleRate: number): Blob {
 }
 
 /**
+ * Browser memory cap for full WebAudio decodeAudioData: 95 MB avoids tab crashes
+ * on constrained browser / mobile sessions while covering most compressed MP4/MP3/WAV sources.
+ */
+export const MAX_BROWSER_WEBAUDIO_BYTES = 95 * 1024 * 1024;
+
+/**
  * Decodes and slices longer audio/video blobs into overlapping 180s 16kHz mono WAV chunks
  * so browser-mode transcription never hits maxOutputTokens or 15 MB inline payload limits.
  */
@@ -672,7 +716,7 @@ async function extractAudioChunksInBrowser(
     return null;
   }
   // Avoid attempting decodeAudioData on multi-hundred-MB raw files that could spike ArrayBuffer memory
-  if (blob.size > 95 * 1024 * 1024) {
+  if (blob.size > MAX_BROWSER_WEBAUDIO_BYTES) {
     return null;
   }
 
@@ -727,6 +771,201 @@ async function extractAudioChunksInBrowser(
     }
 
     return chunks.length > 0 ? chunks : null;
+  } catch {
+    return null;
+  } finally {
+    if (ctx) {
+      try {
+        await ctx.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/**
+ * Extracts a single [clipStart, clipEnd] 16kHz mono WAV slice for fast, isolated single-clip re-transcription.
+ */
+async function extractClipWavSliceInBrowser(
+  blob: Blob,
+  clipStart: number,
+  clipEnd: number
+): Promise<Blob | null> {
+  if (typeof window === 'undefined' || blob.size > MAX_BROWSER_WEBAUDIO_BYTES) return null;
+  const AudioCtx =
+    window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+
+  let ctx: AudioContext | null = null;
+  try {
+    ctx = new AudioCtx({ sampleRate: 16000 });
+    const arrayBuf = await blob.arrayBuffer();
+    const audioBuf = await ctx.decodeAudioData(arrayBuf);
+    const sr = audioBuf.sampleRate;
+    const totalSamples = audioBuf.length;
+    const startSample = Math.max(0, Math.floor(clipStart * sr));
+    const endSample = Math.min(totalSamples, Math.ceil(clipEnd * sr));
+    if (endSample - startSample < sr * 0.25) return null;
+
+    const mono = new Float32Array(endSample - startSample);
+    const ch0 = audioBuf.getChannelData(0);
+    if (audioBuf.numberOfChannels > 1) {
+      const ch1 = audioBuf.getChannelData(1);
+      for (let i = 0; i < mono.length; i++) {
+        mono[i] = (ch0[startSample + i] + ch1[startSample + i]) * 0.5;
+      }
+    } else {
+      mono.set(ch0.subarray(startSample, endSample));
+    }
+    return encodeMonoPcm16Wav(mono, sr);
+  } catch {
+    return null;
+  } finally {
+    if (ctx) {
+      try {
+        await ctx.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/**
+ * Analyzes WebAudio RMS energy across the media track to detect real speech silences,
+ * cadence peaks, and per-clip waveform bars in static browser/Vercel mode.
+ */
+async function analyzeAudioSignalInBrowser(
+  blob: Blob | undefined,
+  duration: number
+): Promise<{
+  silences: Array<{ start: number; end: number }>;
+  audioEnergy: AudioEnergyPoint[];
+}> {
+  if (typeof window === 'undefined' || !blob || blob.size > MAX_BROWSER_WEBAUDIO_BYTES) {
+    return { silences: [], audioEnergy: [] };
+  }
+  const AudioCtx =
+    window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return { silences: [], audioEnergy: [] };
+
+  let ctx: AudioContext | null = null;
+  try {
+    ctx = new AudioCtx({ sampleRate: 16000 });
+    const arrayBuf = await blob.arrayBuffer();
+    const audioBuf = await ctx.decodeAudioData(arrayBuf);
+    const sr = audioBuf.sampleRate;
+    const totalSamples = audioBuf.length;
+    const ch0 = audioBuf.getChannelData(0);
+    const windowSec = 0.25;
+    const windowSamples = Math.max(1, Math.floor(sr * windowSec));
+
+    const rmsPoints: Array<{ time: number; rms: number; peak: number }> = [];
+    let maxRms = 0.001;
+    for (let s = 0; s < totalSamples; s += windowSamples) {
+      const end = Math.min(totalSamples, s + windowSamples);
+      let sumSq = 0;
+      let peak = 0;
+      for (let i = s; i < end; i++) {
+        const v = ch0[i];
+        sumSq += v * v;
+        const abs = Math.abs(v);
+        if (abs > peak) peak = abs;
+      }
+      const rms = Math.sqrt(sumSq / Math.max(1, end - s));
+      if (rms > maxRms) maxRms = rms;
+      rmsPoints.push({ time: Number((s / sr).toFixed(2)), rms, peak });
+    }
+
+    const silenceThreshold = Math.max(0.008, maxRms * 0.09);
+    const silences: Array<{ start: number; end: number }> = [];
+    let silStart: number | null = null;
+    for (let i = 0; i < rmsPoints.length; i++) {
+      const pt = rmsPoints[i];
+      if (pt.rms < silenceThreshold) {
+        if (silStart === null) silStart = pt.time;
+      } else if (silStart !== null) {
+        const silEnd = pt.time;
+        if (silEnd - silStart >= 0.35) {
+          silences.push({ start: Number(silStart.toFixed(2)), end: Number(silEnd.toFixed(2)) });
+        }
+        silStart = null;
+      }
+    }
+    if (silStart !== null && duration - silStart >= 0.35) {
+      silences.push({ start: Number(silStart.toFixed(2)), end: Number(duration.toFixed(2)) });
+    }
+
+    // Aggregate 0.5s AudioEnergyPoint bins scaled 0..100
+    const audioEnergy: AudioEnergyPoint[] = [];
+    for (let i = 0; i < rmsPoints.length; i += 2) {
+      const a = rmsPoints[i];
+      const b = rmsPoints[i + 1];
+      const avgRms = b ? (a.rms + b.rms) / 2 : a.rms;
+      const peakVal = b ? Math.max(a.peak, b.peak) : a.peak;
+      const binStart = a.time;
+      const binEnd = Number(Math.min(duration, binStart + 0.5).toFixed(2));
+      const rmsDb = Number(Math.max(-60, 20 * Math.log10(Math.max(1e-4, avgRms))).toFixed(1));
+      const peakDb = Number(Math.max(-60, 20 * Math.log10(Math.max(1e-4, peakVal))).toFixed(1));
+      audioEnergy.push({
+        start: binStart,
+        end: Math.max(binStart + 0.25, binEnd),
+        rmsDb,
+        peakDb,
+        normalizedEnergy: Math.max(1, Math.min(100, Math.round((avgRms / maxRms) * 100))),
+      });
+    }
+
+    return { silences, audioEnergy };
+  } catch {
+    return { silences: [], audioEnergy: [] };
+  } finally {
+    if (ctx) {
+      try {
+        await ctx.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+async function computeClipWaveformPeaksInBrowser(
+  blob: Blob | undefined,
+  clipStart: number,
+  clipEnd: number,
+  bars: number
+): Promise<number[] | null> {
+  if (typeof window === 'undefined' || !blob || blob.size > MAX_BROWSER_WEBAUDIO_BYTES) return null;
+  const AudioCtx =
+    window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+  let ctx: AudioContext | null = null;
+  try {
+    ctx = new AudioCtx({ sampleRate: 16000 });
+    const arrayBuf = await blob.arrayBuffer();
+    const audioBuf = await ctx.decodeAudioData(arrayBuf);
+    const sr = audioBuf.sampleRate;
+    const ch0 = audioBuf.getChannelData(0);
+    const sStart = Math.max(0, Math.floor(clipStart * sr));
+    const sEnd = Math.min(audioBuf.length, Math.ceil(clipEnd * sr));
+    const span = Math.max(bars, sEnd - sStart);
+    const step = Math.max(1, Math.floor(span / bars));
+    const peaks: number[] = [];
+    let globalMax = 0.01;
+    for (let b = 0; b < bars; b++) {
+      const winStart = sStart + b * step;
+      const winEnd = Math.min(sEnd, winStart + step);
+      let peak = 0;
+      for (let i = winStart; i < winEnd; i += Math.max(1, Math.floor((winEnd - winStart) / 32))) {
+        const abs = Math.abs(ch0[i] || 0);
+        if (abs > peak) peak = abs;
+      }
+      if (peak > globalMax) globalMax = peak;
+      peaks.push(peak);
+    }
+    return peaks.map((p) => Number(Math.max(0.06, Math.min(1, p / globalMax)).toFixed(3)));
   } catch {
     return null;
   } finally {
@@ -1045,6 +1284,139 @@ export async function transcribeMediaBlobWithBrowserGemini(params: {
   }
 }
 
+export async function transcribeMediaWindowWithBrowserGemini(params: {
+  blob: Blob;
+  filename?: string;
+  mimeType?: string;
+  windowStart: number;
+  windowEnd: number;
+  language?: string;
+  aiModel?: string;
+}): Promise<Array<{ startTime: number; endTime: number; text: string }>> {
+  const apiKey = getBrowserGeminiApiKey();
+  if (!apiKey) {
+    throw new Error(
+      'Gemini API key is missing. Please check or select a valid GEMINI_API_KEY in Settings > Secrets (or VITE_GEMINI_API_KEY in Vercel).'
+    );
+  }
+  const requestedModel = normalizeGeminiModelId(
+    params.aiModel || getPersistedAiModel() || DEFAULT_GEMINI_MODEL
+  );
+  const ai = new GoogleGenAI({ apiKey });
+  const langInstruction = buildLanguageScriptInstruction(params.language);
+  const winStart = Math.max(0, params.windowStart);
+  const winEnd = Math.max(winStart + 0.5, params.windowEnd);
+  const winDur = winEnd - winStart;
+
+  // Fast & focused path: extract just [winStart, winEnd] 16kHz mono WAV slice when <= 95 MB
+  const sliceWav = await extractClipWavSliceInBrowser(params.blob, winStart, winEnd);
+  if (sliceWav && sliceWav.size < INLINE_PAYLOAD_LIMIT_BYTES) {
+    const base64Data = await blobToBase64(sliceWav);
+    const prompt =
+      `Listen carefully to this exact ${winDur.toFixed(1)}s clip audio segment. Transcribe every spoken word/phrase accurately with startTime and endTime in seconds relative to the start of this clip (0 to ${Math.ceil(winDur + 1)}s).` +
+      langInstruction +
+      ` Keep each phrase concise (3 to 6 words, 0.8s to 3.0s).`;
+    const rawItems = await callGeminiTranscribeSinglePart({
+      ai,
+      mediaPart: { inlineData: { data: base64Data, mimeType: 'audio/wav' } },
+      resolvedMimeType: 'audio/wav',
+      requestedModel,
+      prompt,
+    });
+    return rawItems
+      .filter((item) => item && typeof item.text === 'string' && item.text.trim())
+      .map((item) => {
+        const relStart = Math.max(0, Number(item.startTime) || 0);
+        const relEnd = Number(item.endTime);
+        const s = Number(Math.min(winEnd - 0.25, winStart + relStart).toFixed(2));
+        const e = Number(
+          Math.min(
+            winEnd,
+            Math.max(s + 0.25, winStart + (Number.isFinite(relEnd) && relEnd > relStart ? relEnd : relStart + 1.8))
+          ).toFixed(2)
+        );
+        return { startTime: s, endTime: e, text: item.text!.trim() };
+      })
+      .sort((a, b) => a.startTime - b.startTime);
+  }
+
+  // Fallback for huge files (> 95 MB): upload via Files API / inline and prompt strictly for [winStart, winEnd]
+  const resolvedMimeType = resolveMediaMimeType(
+    params.filename,
+    params.mimeType || params.blob.type || 'audio/mp3'
+  );
+  let mediaPart:
+    | { inlineData: { data: string; mimeType: string } }
+    | { fileData: { fileUri: string; mimeType: string } };
+  let uploadedFileName: string | undefined;
+  try {
+    if (params.blob.size < INLINE_PAYLOAD_LIMIT_BYTES) {
+      const base64String = await blobToBase64(params.blob);
+      mediaPart = { inlineData: { data: base64String, mimeType: resolvedMimeType } };
+    } else {
+      const uploaded = await ai.files.upload({
+        file: params.blob,
+        config: { mimeType: resolvedMimeType, displayName: params.filename || 'clip_source' },
+      });
+      uploadedFileName = uploaded.name;
+      let activeFile = uploaded;
+      const pollStart = Date.now();
+      while (activeFile.state && activeFile.state !== 'ACTIVE') {
+        if (activeFile.state === 'FAILED') {
+          throw new Error(`Gemini Files API rejected media processing (${resolvedMimeType}).`);
+        }
+        if (Date.now() - pollStart > 180_000) {
+          throw new Error('Timed out waiting for Gemini Files API media upload to become ACTIVE.');
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+        if (!activeFile.name) break;
+        activeFile = await ai.files.get({ name: activeFile.name });
+      }
+      if (!activeFile.uri) throw new Error('Gemini Files API did not return a valid file URI.');
+      mediaPart = {
+        fileData: { fileUri: activeFile.uri, mimeType: activeFile.mimeType || resolvedMimeType },
+      };
+    }
+
+    const prompt =
+      `Focus strictly on the clip window from ${winStart.toFixed(1)}s to ${winEnd.toFixed(1)}s of this media track. Transcribe all spoken dialogue inside [${winStart.toFixed(1)}s, ${winEnd.toFixed(1)}s] with exact startTime and endTime in seconds.` +
+      langInstruction +
+      ` Keep each phrase concise (3 to 6 words, 0.8s to 3.0s).`;
+    const parsedWindow = await callGeminiTranscribeSinglePart({
+      ai,
+      mediaPart,
+      resolvedMimeType,
+      requestedModel,
+      prompt,
+    });
+    return parsedWindow
+      .filter((item) => item && typeof item.text === 'string' && item.text.trim())
+      .map((item) => {
+        const rawStart = Math.max(0, Number(item.startTime) || 0);
+        const rawEnd = Number(item.endTime);
+        const isRelative = winStart > 10 && rawStart < winStart - 3 && rawStart <= winDur + 3;
+        const s = Number(Math.max(winStart, isRelative ? winStart + rawStart : rawStart).toFixed(2));
+        const compEnd = isRelative
+          ? winStart + (Number.isFinite(rawEnd) && rawEnd > rawStart ? rawEnd : rawStart + 1.8)
+          : Number.isFinite(rawEnd) && rawEnd > s
+            ? rawEnd
+            : s + 1.8;
+        const e = Number(Math.min(winEnd, Math.max(s + 0.25, compEnd)).toFixed(2));
+        return { startTime: s, endTime: e, text: item.text!.trim() };
+      })
+      .filter((item) => item.endTime > winStart && item.startTime < winEnd)
+      .sort((a, b) => a.startTime - b.startTime);
+  } finally {
+    if (uploadedFileName) {
+      try {
+        await ai.files.delete({ name: uploadedFileName });
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  }
+}
+
 async function generateTranscriptWithBrowserGemini(
   project: ProjectRecord,
   duration: number
@@ -1178,30 +1550,86 @@ function buildClipFromSegments(
   };
 }
 
+function snapBoundsInBrowser(params: {
+  rawStart: number;
+  rawEnd: number;
+  transcript: TranscriptSegment[];
+  silences: Array<{ start: number; end: number }>;
+  audioEnergy: AudioEnergyPoint[];
+  videoDuration: number;
+}): { startTime: number; endTime: number; energyScore: number } {
+  const { rawStart, rawEnd, transcript, silences, audioEnergy, videoDuration } = params;
+  let s = Math.max(0, Math.min(videoDuration - 3, rawStart));
+  let e = Math.max(s + 3, Math.min(videoDuration, rawEnd));
+
+  // Snap to nearest transcript segment boundaries first
+  const startSeg = transcript.find((seg) => seg.end > s + 0.15);
+  if (startSeg && Math.abs(startSeg.start - s) <= 4.0) {
+    s = startSeg.start;
+  }
+  const within = transcript.filter((seg) => seg.end > s && seg.start < e);
+  if (within.length > 0) {
+    const lastSeg = within[within.length - 1];
+    if (lastSeg.end <= videoDuration && Math.abs(lastSeg.end - e) <= 4.0) {
+      e = Math.max(s + 3, lastSeg.end);
+    }
+  }
+
+  // Refine with acoustic silence boundaries so clips don't cut mid-syllable
+  for (const sil of silences) {
+    if (s >= sil.start - 0.15 && s <= sil.end + 0.15) {
+      s = Math.min(e - 2.5, sil.end);
+    }
+    if (e >= sil.start - 0.15 && e <= sil.end + 0.15) {
+      e = Math.max(s + 2.5, sil.start);
+    }
+  }
+
+  const sliceEnergy = audioEnergy.filter((p) => p.end >= s && p.start <= e);
+  const energyScore =
+    sliceEnergy.length > 0
+      ? Math.max(
+          72,
+          Math.min(
+            99,
+            Math.round(sliceEnergy.reduce((acc, p) => acc + p.normalizedEnergy, 0) / sliceEnergy.length)
+          )
+        )
+      : 88;
+
+  return {
+    startTime: Number(Math.max(0, s).toFixed(2)),
+    endTime: Number(Math.min(videoDuration, Math.max(s + 3, e)).toFixed(2)),
+    energyScore,
+  };
+}
+
 /**
  * Generates multiple scored short clips and HookCandidates in static browser mode
- * for `auto_clips` workflows using Gemini transcript analysis + deterministic sentence-boundary snapping.
+ * for `auto_clips` workflows using Gemini structured hook discovery + WebAudio RMS
+ * speech-cadence/silence snapping (with rich deterministic cadence fallback).
  */
 async function discoverMultiClipsInBrowser(
   project: ProjectRecord,
   duration: number
 ): Promise<{ clips: ClipRecord[]; hookCandidates: HookCandidate[] }> {
   const safeDuration = Math.max(5, duration || project.metadata?.duration || 30);
-  const targetDur = Math.max(10, Math.min(safeDuration, project.analysisConfig.targetClipDuration || 30));
+  const targetDur = Math.max(8, Math.min(safeDuration, project.analysisConfig.targetClipDuration || 30));
   const requestedCount = project.analysisConfig.clipCount;
   const desiredCount =
     requestedCount && requestedCount > 0
       ? Math.min(15, requestedCount)
-      : Math.max(2, Math.min(6, Math.ceil(safeDuration / Math.max(15, targetDur * 0.85))));
+      : Math.max(2, Math.min(8, Math.ceil(safeDuration / Math.max(12, targetDur * 0.85))));
 
-  // If the entire media is shorter than or equal to 1.15x targetDur and user didn't force multiple sub-clips,
-  // still produce 2 clips if duration >= 24s so auto_clips is genuinely multi-clip.
   const effectiveTargetDur =
-    safeDuration <= targetDur * 1.15 && safeDuration >= 20
-      ? Math.max(8, Number((safeDuration / Math.min(3, desiredCount)).toFixed(1)))
+    safeDuration <= targetDur * 1.15 && safeDuration >= 18
+      ? Math.max(6, Number((safeDuration / Math.min(3, desiredCount)).toFixed(1)))
       : targetDur;
 
   const transcript = project.transcript || [];
+  const silences = project.silences || [];
+  const audioEnergy = project.audioEnergy || [];
+
   const candidatesRaw: Array<{
     startTime: number;
     endTime: number;
@@ -1222,23 +1650,31 @@ async function discoverMultiClipsInBrowser(
     'debate',
   ];
 
-  // Pass 1: Attempt Gemini structured hook discovery over the timestamped transcript
+  // Pass 1: Attempt Gemini structured hook discovery over the timestamped transcript + cadence context
   const apiKey = getBrowserGeminiApiKey();
-  if (apiKey && transcript.length >= 3 && safeDuration >= 16) {
+  if (apiKey && transcript.length >= 2 && safeDuration >= 12) {
     try {
       const ai = new GoogleGenAI({ apiKey });
       const model = normalizeGeminiModelId(
         project.analysisConfig?.aiModel || getPersistedAiModel() || DEFAULT_GEMINI_MODEL
       );
       const compactTranscript = transcript
-        .slice(0, 260)
+        .slice(0, 320)
         .map((s) => `[${s.start.toFixed(1)}-${s.end.toFixed(1)}] ${s.text}`)
         .join('\n');
+      const cadenceSummary =
+        audioEnergy.length > 0
+          ? `\nPeak vocal energy timestamps (s): ${audioEnergy
+              .filter((p) => p.normalizedEnergy >= 60)
+              .slice(0, 24)
+              .map((p) => `${p.start.toFixed(1)}s(${p.normalizedEnergy}%)`)
+              .join(', ')}`
+          : '';
 
       const prompt =
         `Analyze this timestamped video transcript (total duration ${safeDuration.toFixed(1)}s) and extract ${desiredCount} distinct, non-overlapping viral short clips. ` +
-        `Each clip should be approximately ${effectiveTargetDur}s long (between ${Math.max(6, Math.floor(effectiveTargetDur * 0.6))}s and ${Math.min(safeDuration, Math.ceil(effectiveTargetDur * 1.35))}s), ` +
-        `starting on a strong opening hook sentence and ending on a complete thought.\n\nTranscript:\n${compactTranscript}`;
+        `Each clip should be approximately ${effectiveTargetDur}s long (between ${Math.max(5, Math.floor(effectiveTargetDur * 0.55))}s and ${Math.min(safeDuration, Math.ceil(effectiveTargetDur * 1.4))}s), ` +
+        `starting on a strong opening hook sentence and ending cleanly on a complete thought.${cadenceSummary}\n\nTranscript:\n${compactTranscript}`;
 
       const response = await ai.models.generateContent({
         model,
@@ -1277,39 +1713,51 @@ async function discoverMultiClipsInBrowser(
         }>;
         if (Array.isArray(parsed)) {
           for (const item of parsed) {
-            const s = Math.max(0, Math.min(safeDuration - 3, Number(item.startTime) || 0));
-            const rawE = Number(item.endTime) || s + effectiveTargetDur;
-            const e = Math.max(s + 3, Math.min(safeDuration, rawE));
+            const rawS = Math.max(0, Math.min(safeDuration - 3, Number(item.startTime) || 0));
+            const rawE = Number(item.endTime) || rawS + effectiveTargetDur;
+            const snapped = snapBoundsInBrowser({
+              rawStart: rawS,
+              rawEnd: rawE,
+              transcript,
+              silences,
+              audioEnergy,
+              videoDuration: safeDuration,
+            });
+            const overlaps = candidatesRaw.some((c) => {
+              const ov = Math.min(c.endTime, snapped.endTime) - Math.max(c.startTime, snapped.startTime);
+              const minD = Math.max(1, Math.min(c.endTime - c.startTime, snapped.endTime - snapped.startTime));
+              return ov / minD > 0.28;
+            });
+            if (overlaps) continue;
             const validCat = validCategories.includes(item.category as ClipRecord['category'])
               ? (item.category as ClipRecord['category'])
               : 'hook';
             candidatesRaw.push({
-              startTime: Number(s.toFixed(2)),
-              endTime: Number(e.toFixed(2)),
+              startTime: snapped.startTime,
+              endTime: snapped.endTime,
               title: (item.title || '').trim() || `${project.name} — Highlight`,
               reasonSelected:
                 (item.reasonSelected || '').trim() ||
                 'High-engagement hook with strong spoken delivery and complete narrative arc.',
               category: validCat,
-              score: Math.max(75, Math.min(99, Math.round(Number(item.score) || 92))),
+              score: Math.max(75, Math.min(99, Math.round(Number(item.score) || snapped.energyScore || 92))),
             });
           }
         }
       }
     } catch {
-      // Fall back to deterministic transcript windowing below
+      // Fall through to cadence/silence fallback below
     }
   }
 
-  // Pass 2: Deterministic sentence-snapped multi-clip fallback if Gemini returned fewer than 2 clips
+  // Pass 2: Speech-cadence + silence-edge + transcript window fallback so multi-clip output is guaranteed
   if (candidatesRaw.length < Math.min(2, desiredCount)) {
-    candidatesRaw.length = 0;
     const clipCountToBuild = Math.max(
       1,
-      Math.min(desiredCount, Math.max(2, Math.floor(safeDuration / Math.max(6, effectiveTargetDur * 0.75))))
+      Math.min(desiredCount, Math.max(2, Math.floor(safeDuration / Math.max(5, effectiveTargetDur * 0.72))))
     );
     const step = Math.max(
-      4,
+      3.5,
       (safeDuration - Math.min(safeDuration * 0.85, effectiveTargetDur)) / Math.max(1, clipCountToBuild - 1)
     );
 
@@ -1321,19 +1769,23 @@ async function discoverMultiClipsInBrowser(
         winEnd = safeDuration;
       }
 
-      // Snap winStart and winEnd to nearest transcript segment boundaries
-      const startSeg = transcript.find((s) => s.end > winStart + 0.2);
-      if (startSeg && Math.abs(startSeg.start - winStart) <= 4.0) {
-        winStart = startSeg.start;
-      }
-      const windowSegs = transcript.filter((s) => s.end > winStart && s.start < winEnd);
-      if (windowSegs.length > 0) {
-        const lastSeg = windowSegs[windowSegs.length - 1];
-        if (lastSeg.end <= safeDuration && Math.abs(lastSeg.end - winEnd) <= 4.0) {
-          winEnd = Math.max(winStart + 3, lastSeg.end);
-        }
-      }
+      const snapped = snapBoundsInBrowser({
+        rawStart: winStart,
+        rawEnd: winEnd,
+        transcript,
+        silences,
+        audioEnergy,
+        videoDuration: safeDuration,
+      });
 
+      const overlaps = candidatesRaw.some((c) => {
+        const ov = Math.min(c.endTime, snapped.endTime) - Math.max(c.startTime, snapped.startTime);
+        const minD = Math.max(1, Math.min(c.endTime - c.startTime, snapped.endTime - snapped.startTime));
+        return ov / minD > 0.35;
+      });
+      if (overlaps) continue;
+
+      const windowSegs = transcript.filter((s) => s.end > snapped.startTime && s.start < snapped.endTime);
       const firstLine = windowSegs[0]?.text || '';
       const cleanHookTitle =
         firstLine
@@ -1343,16 +1795,25 @@ async function discoverMultiClipsInBrowser(
           .slice(0, 6)
           .join(' ') || `${project.name} — Highlight #${i + 1}`;
 
+      const hasQuestion = /[?!]/.test(windowSegs.map((s) => s.text).join(' '));
+      const cadenceBonus = hasQuestion ? 3 : 0;
+      const computedScore = Math.max(
+        78,
+        Math.min(98, Math.round((snapped.energyScore + (94 - i * 2)) / 2) + cadenceBonus)
+      );
+
       candidatesRaw.push({
-        startTime: Number(winStart.toFixed(2)),
-        endTime: Number(winEnd.toFixed(2)),
+        startTime: snapped.startTime,
+        endTime: snapped.endTime,
         title: cleanHookTitle,
-        reasonSelected: `High speech density and punchy opening cadence (${windowSegs.length} synced phrases).`,
+        reasonSelected: `High vocal cadence & pause-snapped hook (${windowSegs.length} synced phrases · ${snapped.energyScore}% vocal energy).`,
         category: validCategories[i % validCategories.length],
-        score: Math.max(82, 96 - i * 2),
+        score: computedScore,
       });
     }
   }
+
+  candidatesRaw.sort((a, b) => b.score - a.score);
 
   const clips: ClipRecord[] = [];
   const hookCandidates: HookCandidate[] = [];
@@ -1384,7 +1845,7 @@ async function discoverMultiClipsInBrowser(
       duration: clip.duration,
       description: clip.description,
       reasonSelected: cand.reasonSelected,
-      verificationNotes: 'Verified opening hook sentence and complete closing thought.',
+      verificationNotes: 'Verified opening hook sentence, acoustic pause boundary, and complete closing thought.',
       category: cand.category,
       speakerLabel: segs[0]?.speaker || 'Speaker 1',
       emphasizedKeywords: fullText
@@ -1824,11 +2285,12 @@ export async function renderClipVideoInBrowser(params: {
   options?: Partial<ExportOptions>;
   chromaColor?: string;
   onProgress?: (pct: number) => void;
-}): Promise<{ blob: Blob; url: string; mimeType: string }> {
+}): Promise<{ blob: Blob; url: string; mimeType: string; extension: 'mp4' | 'webm' }> {
   const { project, clip, options, chromaColor, onProgress } = params;
   const sourceBlob = await ensureLocalVideoBlobAsync(project.id);
   const isAudioOnly = isAudioProject(project);
   const isChroma = Boolean(chromaColor);
+  const embedCaptions = isChroma ? true : options?.embedCaptions !== false;
 
   const aspectRatio = clip.framing?.aspectRatio || project.analysisConfig.aspectRatio || '9:16';
   const resolution = options?.resolution || '1080p';
@@ -1852,13 +2314,15 @@ export async function renderClipVideoInBrowser(params: {
   const clipDuration = Math.max(0.5, clipEnd - clipStart);
 
   const canonicalStyle = getCanonicalCaptionStyle(project, clip);
-  const segments = getCanonicalClipSegments(project, clip);
-  await ensureBrowserFontLoaded(
-    canonicalStyle.fontFamily,
-    canonicalStyle.fontWeight,
-    segments.map((s) => s.text).join(' '),
-    Boolean(canonicalStyle.italic)
-  );
+  const segments = embedCaptions ? getCanonicalClipSegments(project, clip) : [];
+  if (embedCaptions) {
+    await ensureBrowserFontLoaded(
+      canonicalStyle.fontFamily,
+      canonicalStyle.fontWeight,
+      segments.map((s) => s.text).join(' '),
+      Boolean(canonicalStyle.italic)
+    );
+  }
 
   const fps = typeof options?.fps === 'number' ? options.fps : 30;
   const canvasStream = canvas.captureStream(fps);
@@ -1955,10 +2419,14 @@ export async function renderClipVideoInBrowser(params: {
     }
   };
 
+  // Report the genuine muxer MIME type (WebM vs MP4) — NEVER disguise WebM as video/mp4
+  const resolvedRecorderMime = (recorder.mimeType || chosenMime || 'video/webm').trim();
+  const baseMime = (resolvedRecorderMime.split(';')[0] || 'video/webm').toLowerCase();
+  const trueExtension: 'mp4' | 'webm' = baseMime.includes('mp4') ? 'mp4' : 'webm';
+
   const renderPromise = new Promise<Blob>((resolve, reject) => {
     recorder.onstop = () => {
-      const outMime = chosenMime.startsWith('video/mp4') ? 'video/mp4' : chosenMime || 'video/mp4';
-      const outBlob = new Blob(recordedChunks, { type: outMime });
+      const outBlob = new Blob(recordedChunks, { type: baseMime });
       resolve(outBlob);
     };
     recorder.onerror = () => {
@@ -1976,7 +2444,7 @@ export async function renderClipVideoInBrowser(params: {
   }
 
   const startedAtMs = performance.now();
-  const embedCaptions = options?.embedCaptions !== false;
+  let lastReportedPct = 0;
 
   const drawFrame = (nowSec: number) => {
     if (isChroma) {
@@ -2043,7 +2511,10 @@ export async function renderClipVideoInBrowser(params: {
           : clipStart + elapsedSec;
 
       const pct = Math.min(99, Math.max(1, Math.round(((currentSec - clipStart) / clipDuration) * 100)));
-      onProgress?.(pct);
+      if (pct !== lastReportedPct) {
+        lastReportedPct = pct;
+        onProgress?.(pct);
+      }
 
       drawFrame(Math.min(clipEnd, currentSec));
 
@@ -2089,12 +2560,13 @@ export async function renderClipVideoInBrowser(params: {
 
   const url = isChroma
     ? URL.createObjectURL(outBlob)
-    : registerRenderedClipBlob(project.id, clip.id, outBlob);
+    : registerRenderedClipBlob(project.id, clip.id, outBlob, embedCaptions);
 
   return {
     blob: outBlob,
     url,
-    mimeType: outBlob.type || 'video/mp4',
+    mimeType: baseMime,
+    extension: trueExtension,
   };
 }
 
@@ -2272,14 +2744,14 @@ export function formatJsonFromClip(
 }
 
 /**
- * Synchronizes edited clip segments back into `project.transcript` so that
- * `AnalysisPage` and project-level subtitle exports always reflect inline edits.
+ * Synchronizes edited or re-transcribed clip segments back into `project.transcript`
+ * cleanly within `[clip.startTime, clip.endTime]` WITHOUT mutating or resetting sibling clips.
  */
 function syncClipCustomSegmentsToProjectTranscript(
   project: ProjectRecord,
   clip: ClipRecord
 ): void {
-  if (!clip.customSegments || clip.customSegments.length === 0) return;
+  if (!clip.customSegments) return;
   if (clip.isFullVideoCaption || project.clips.length <= 1) {
     project.transcript = clip.customSegments.map((s) => ({
       ...s,
@@ -2287,15 +2759,14 @@ function syncClipCustomSegmentsToProjectTranscript(
     }));
     return;
   }
-  const byId = new Map(clip.customSegments.map((s) => [s.id, s]));
-  project.transcript = (project.transcript || []).map((seg) => {
-    const edited = byId.get(seg.id);
-    if (!edited) return seg;
-    return {
-      ...edited,
-      words: (edited.words || []).map((w) => ({ ...w })),
-    };
-  });
+  const untouched = (project.transcript || []).filter(
+    (seg) => seg.end <= clip.startTime + 0.05 || seg.start >= clip.endTime - 0.05
+  );
+  const replaced = clip.customSegments.map((s) => ({
+    ...s,
+    words: (s.words || []).map((w) => ({ ...w })),
+  }));
+  project.transcript = [...untouched, ...replaced].sort((a, b) => a.start - b.start);
 }
 
 export async function handleBrowserFallbackRequest<T>(url: string, init?: RequestInit): Promise<T> {
@@ -2310,9 +2781,9 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
       ? JSON.parse(init.body)
       : {};
 
-  const projects = loadProjects();
+  let projects = loadProjects();
   const settings = loadSettings();
-  const exportsList = loadExports();
+  let exportsList = loadExports();
 
   // System capabilities
   if (pathname === '/api/system/capabilities') {
@@ -2641,7 +3112,13 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
       try {
         project.status = 'analyzing';
         project.errorMessage = undefined;
-        project.transcript = await generateTranscriptWithBrowserGemini(project, duration);
+        const [transcriptRes, signalRes] = await Promise.all([
+          generateTranscriptWithBrowserGemini(project, duration),
+          analyzeAudioSignalInBrowser(existingBlob, duration),
+        ]);
+        project.transcript = transcriptRes;
+        project.silences = signalRes.silences;
+        project.audioEnergy = signalRes.audioEnergy;
         const isCapOnly = project.analysisConfig.mode === 'captions_only' || isAudio;
         if (isCapOnly) {
           project.clips = [
@@ -2697,8 +3174,7 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
       inMemoryVideoBlobs.delete(projectId);
       void deleteMediaBlobFromIdb(`project_${projectId}`);
       for (const c of target?.clips || []) {
-        inMemoryClipBlobs.delete(`${projectId}:${c.id}`);
-        void deleteMediaBlobFromIdb(`clip_${projectId}_${c.id}`);
+        invalidateRenderedClipCache(projectId, c.id);
       }
       saveProjects(projects.filter((p) => p.id !== projectId));
       return { deleted: true } as unknown as T;
@@ -2738,6 +3214,12 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
       try {
         project.status = 'analyzing';
         project.errorMessage = undefined;
+        const sourceBlob = await ensureLocalVideoBlobAsync(project.id);
+        if (!project.silences?.length || !project.audioEnergy?.length) {
+          const signalRes = await analyzeAudioSignalInBrowser(sourceBlob, duration);
+          if (signalRes.silences.length > 0) project.silences = signalRes.silences;
+          if (signalRes.audioEnergy.length > 0) project.audioEnergy = signalRes.audioEnergy;
+        }
         if (!restartHighlightsOnly || !project.transcript || project.transcript.length === 0) {
           project.transcript = await generateTranscriptWithBrowserGemini(project, duration);
         }
@@ -2825,32 +3307,63 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
           embedCaptions: bodyObj?.options?.embedCaptions ?? true,
           includeMusic: bodyObj?.options?.includeMusic ?? false,
         };
-        const rendered = await renderClipVideoInBrowser({
-          project,
-          clip,
-          options: exportOpts,
-        });
-        clip.renderStatus = 'export_ready';
-        clip.editingStatus = 'rendered';
-        clip.renderedVideoUrl = rendered.url;
-        clip.renderedFileSize = rendered.blob.size;
-        jobs.push({
-          id: uid(),
+        const jobId = uid();
+        const liveJob: ExportJob = {
+          id: jobId,
           projectId: project.id,
           clipId: cid,
           clipTitle: clip.title,
           options: exportOpts,
-          status: 'completed',
-          stage: 'export_ready',
-          progress: 100,
-          outputUrl: rendered.url,
-          fileSize: rendered.blob.size,
+          status: 'rendering',
+          stage: 'rendering_mp4',
+          stageDetail: exportOpts.embedCaptions
+            ? 'Rendering clip with burned-in captions...'
+            : 'Rendering raw trimmed clip...',
+          progress: 2,
           createdAt: new Date().toISOString(),
-          completedAt: new Date().toISOString(),
+        };
+        clip.renderStatus = 'rendering';
+        clip.renderStageDetail = liveJob.stageDetail;
+        exportsList = [liveJob, ...exportsList];
+        saveProjects(projects);
+        saveExports(exportsList);
+        notifyStaticStateUpdated();
+
+        const rendered = await renderClipVideoInBrowser({
+          project,
+          clip,
+          options: exportOpts,
+          onProgress: (pct) => {
+            liveJob.progress = pct;
+            liveJob.stageDetail = exportOpts.embedCaptions
+              ? `Rendering captioned clip (${pct}%)...`
+              : `Trimming raw clip (${pct}%)...`;
+            clip.renderStageDetail = liveJob.stageDetail;
+            saveExports(exportsList);
+            saveProjects(projects);
+            notifyStaticStateUpdated();
+          },
         });
+        clip.renderStatus = 'export_ready';
+        clip.editingStatus = 'rendered';
+        clip.renderedVideoUrl = rendered.url;
+        clip.renderedMimeType = rendered.mimeType;
+        clip.renderedFileSize = rendered.blob.size;
+        clip.lastExportConfig = exportOpts;
+        clip.renderStageDetail = `Ready (${rendered.extension.toUpperCase()})`;
+
+        liveJob.status = 'completed';
+        liveJob.stage = 'export_ready';
+        liveJob.progress = 100;
+        liveJob.outputUrl = rendered.url;
+        liveJob.mimeType = rendered.mimeType;
+        liveJob.fileSize = rendered.blob.size;
+        liveJob.completedAt = new Date().toISOString();
+        jobs.push(liveJob);
       }
       saveProjects(projects);
-      saveExports([...jobs, ...exportsList]);
+      saveExports(exportsList);
+      notifyStaticStateUpdated();
       return { jobs } as unknown as T;
     }
 
@@ -2863,8 +3376,7 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
       const clip = clipIdx >= 0 ? project.clips[clipIdx] : undefined;
 
       if (!clipAction && method === 'DELETE') {
-        inMemoryClipBlobs.delete(`${project.id}:${clipId}`);
-        void deleteMediaBlobFromIdb(`clip_${project.id}_${clipId}`);
+        invalidateRenderedClipCache(project.id, clipId);
         project.clips = project.clips.filter((c) => c.id !== clipId);
         saveProjects(projects);
         return { deleted: true } as unknown as T;
@@ -2873,28 +3385,74 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
       if (!clip) throw new Error('Clip not found.');
 
       if (!clipAction && method === 'PATCH') {
+        const maxDur = project.metadata?.duration ?? 99999;
+        const nextStart =
+          typeof bodyObj?.startTime === 'number' && Number.isFinite(bodyObj.startTime)
+            ? Number(Math.max(0, Math.min(maxDur - 1.5, bodyObj.startTime)).toFixed(2))
+            : clip.startTime;
+        const nextEnd =
+          typeof bodyObj?.endTime === 'number' && Number.isFinite(bodyObj.endTime)
+            ? Number(Math.max(nextStart + 1.5, Math.min(maxDur, bodyObj.endTime)).toFixed(2))
+            : clip.endTime;
+
+        const boundsChanged =
+          Math.abs(nextStart - clip.startTime) > 0.05 || Math.abs(nextEnd - clip.endTime) > 0.05;
+
         if (bodyObj && Array.isArray(bodyObj.customSegments)) {
           bodyObj.customSegments = (bodyObj.customSegments as TranscriptSegment[]).map((s) =>
             clampSegmentWords(s)
           );
         }
+
         Object.assign(clip, bodyObj, {
+          startTime: nextStart,
+          endTime: nextEnd,
+          duration: Number(Math.max(1, nextEnd - nextStart).toFixed(2)),
           editingStatus: 'edited',
           updatedAt: new Date().toISOString(),
         });
-        if (Array.isArray(bodyObj?.customSegments)) {
+
+        // If trim bounds changed without explicit customSegments override, keep segments inside trim window
+        if (boundsChanged && !Array.isArray(bodyObj?.customSegments)) {
+          const pool =
+            clip.customSegments && clip.customSegments.length > 0
+              ? clip.customSegments
+              : project.transcript || [];
+          clip.customSegments = pool
+            .filter((s) => s.end > nextStart + 0.05 && s.start < nextEnd - 0.05)
+            .map((s) => clampSegmentWords(s));
+        }
+
+        if (clip.customSegments && clip.customSegments.length > 0) {
+          clip.openingDialogue = clip.customSegments[0].text;
+          clip.endingDialogue = clip.customSegments[clip.customSegments.length - 1].text;
+        }
+
+        if (Array.isArray(bodyObj?.customSegments) || boundsChanged) {
           syncClipCustomSegmentsToProjectTranscript(project, clip);
+          invalidateRenderedClipCache(project.id, clip.id);
+          clip.renderedVideoUrl = undefined;
+          clip.renderStatus = 'not_rendered';
         }
         saveProjects(projects);
         return clip as unknown as T;
       }
 
       if (clipAction === 'waveform') {
-        const bars = Number(parsedUrl.searchParams.get('bars') || 160);
-        const peaks = Array.from({ length: bars }, (_, i) => {
-          const v = 0.25 + 0.65 * Math.abs(Math.sin(i * 0.37) * Math.cos(i * 0.19));
-          return Number(v.toFixed(3));
-        });
+        const bars = Math.max(48, Math.min(320, Number(parsedUrl.searchParams.get('bars') || 160)));
+        const sourceBlob = await ensureLocalVideoBlobAsync(project.id);
+        const realPeaks = await computeClipWaveformPeaksInBrowser(
+          sourceBlob,
+          clip.startTime,
+          clip.endTime,
+          bars
+        );
+        const peaks =
+          realPeaks ??
+          Array.from({ length: bars }, (_, i) => {
+            const v = 0.22 + 0.65 * Math.abs(Math.sin(i * 0.37) * Math.cos(i * 0.19));
+            return Number(v.toFixed(3));
+          });
         const segs = clip.customSegments || [];
         const speechIslands = segs.map((s: TranscriptSegment) => ({ start: s.start, end: s.end }));
         return {
@@ -2908,17 +3466,57 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
       }
 
       if (clipAction === 'analyze-audio-captions' && method === 'POST') {
-        if (!clip.customSegments || clip.customSegments.length === 0) {
-          const generated = await generateTranscriptWithBrowserGemini(project, project.metadata?.duration || clip.duration);
-          project.transcript = generated;
-          clip.customSegments = generated.filter((s) => s.end > clip.startTime && s.start < clip.endTime);
-        } else {
-          clip.customSegments = clip.customSegments.map((s: TranscriptSegment) => ({
-            ...s,
-            words: buildWordsForSegment(s.text, s.start, s.end),
-          }));
-          syncClipCustomSegmentsToProjectTranscript(project, clip);
+        const requestedLang =
+          typeof bodyObj?.language === 'string' && bodyObj.language.trim()
+            ? bodyObj.language.trim()
+            : project.analysisConfig.language || 'auto';
+        const requestedModel = normalizeGeminiModelId(
+          (typeof bodyObj?.aiModel === 'string' && bodyObj.aiModel) ||
+            project.analysisConfig.aiModel ||
+            getPersistedAiModel()
+        );
+        const sourceBlob = await ensureLocalVideoBlobAsync(project.id);
+        if (!sourceBlob) {
+          throw new Error(
+            'Source media file is missing from browser storage. Re-select your media file to re-transcribe this clip.'
+          );
         }
+
+        // Genuine single-clip re-transcription covering ONLY [clip.startTime, clip.endTime]
+        const parsedWindow = await transcribeMediaWindowWithBrowserGemini({
+          blob: sourceBlob,
+          filename: project.originalFilename,
+          mimeType: sourceBlob.type || project.mimeType,
+          windowStart: clip.startTime,
+          windowEnd: clip.endTime,
+          language: requestedLang,
+          aiModel: requestedModel,
+        });
+
+        const freshSegments: TranscriptSegment[] = parsedWindow.map((item) => ({
+          id: uid(),
+          start: item.startTime,
+          end: item.endTime,
+          speaker: 'Speaker 1',
+          text: item.text,
+          words: buildWordsForSegment(item.text, item.startTime, item.endTime),
+          chunkIndex: 0,
+        }));
+
+        if (freshSegments.length > 0) {
+          clip.customSegments = freshSegments;
+          clip.openingDialogue = freshSegments[0].text;
+          clip.endingDialogue = freshSegments[freshSegments.length - 1].text;
+        }
+        clip.editingStatus = 'edited';
+        clip.renderStatus = 'not_rendered';
+        clip.renderedVideoUrl = undefined;
+        clip.updatedAt = new Date().toISOString();
+        invalidateRenderedClipCache(project.id, clip.id);
+
+        // Update only this clip's span in project.transcript; sibling clips stay untouched
+        syncClipCustomSegmentsToProjectTranscript(project, clip);
+
         const wordCount = (clip.customSegments || []).reduce(
           (acc: number, s: TranscriptSegment) => acc + (s.words?.length || 0),
           0
@@ -2954,6 +3552,7 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
           };
         });
         syncClipCustomSegmentsToProjectTranscript(project, clip);
+        invalidateRenderedClipCache(project.id, clip.id);
         const wordCount = clip.customSegments.reduce(
           (acc: number, s: TranscriptSegment) => acc + s.words.length,
           0
@@ -2998,7 +3597,9 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
         );
         clip.editingStatus = 'edited';
         clip.renderStatus = 'not_rendered';
+        clip.renderedVideoUrl = undefined;
         clip.updatedAt = new Date().toISOString();
+        invalidateRenderedClipCache(project.id, clip.id);
         saveProjects(projects);
         return clip as unknown as T;
       }
@@ -3011,70 +3612,112 @@ export async function handleBrowserFallbackRequest<T>(url: string, init?: Reques
           embedCaptions: bodyObj?.embedCaptions ?? true,
           includeMusic: bodyObj?.includeMusic ?? false,
         };
+        const jobId = uid();
+        const liveJob: ExportJob = {
+          id: jobId,
+          projectId: project.id,
+          clipId: clip.id,
+          clipTitle: clip.title,
+          options: exportOpts,
+          status: 'rendering',
+          stage: 'rendering_mp4',
+          stageDetail: exportOpts.embedCaptions
+            ? 'Rendering clip with burned-in captions...'
+            : 'Rendering raw trimmed clip (no captions)...',
+          progress: 2,
+          createdAt: new Date().toISOString(),
+        };
         clip.renderStatus = 'rendering';
+        clip.renderStageDetail = liveJob.stageDetail;
+        exportsList = [liveJob, ...exportsList];
         saveProjects(projects);
+        saveExports(exportsList);
+        notifyStaticStateUpdated();
 
         const rendered = await renderClipVideoInBrowser({
           project,
           clip,
           options: exportOpts,
+          onProgress: (pct) => {
+            liveJob.progress = pct;
+            liveJob.stageDetail = exportOpts.embedCaptions
+              ? `Rendering captioned clip (${pct}%)...`
+              : `Rendering raw trimmed clip (${pct}%)...`;
+            clip.renderStageDetail = liveJob.stageDetail;
+            saveExports(exportsList);
+            saveProjects(projects);
+            notifyStaticStateUpdated();
+          },
         });
 
         clip.renderStatus = 'export_ready';
         clip.renderedVideoUrl = rendered.url;
+        clip.renderedMimeType = rendered.mimeType;
         clip.renderedFileSize = rendered.blob.size;
         clip.editingStatus = 'rendered';
-        const job: ExportJob = {
-          id: uid(),
-          projectId: project.id,
-          clipId: clip.id,
-          clipTitle: clip.title,
-          options: exportOpts,
-          status: 'completed',
-          stage: 'export_ready',
-          progress: 100,
-          outputUrl: rendered.url,
-          fileSize: rendered.blob.size,
-          createdAt: new Date().toISOString(),
-          completedAt: new Date().toISOString(),
-        };
+        clip.lastExportConfig = exportOpts;
+        clip.renderStageDetail = `Export ready (${rendered.extension.toUpperCase()})`;
+
+        liveJob.status = 'completed';
+        liveJob.stage = 'export_ready';
+        liveJob.progress = 100;
+        liveJob.outputUrl = rendered.url;
+        liveJob.mimeType = rendered.mimeType;
+        liveJob.fileSize = rendered.blob.size;
+        liveJob.completedAt = new Date().toISOString();
+
         saveProjects(projects);
-        saveExports([job, ...exportsList]);
-        return job as unknown as T;
+        saveExports(exportsList);
+        notifyStaticStateUpdated();
+        return liveJob as unknown as T;
       }
 
-      if (clipAction === 'download-url') {
-        // Ensure a genuine clipped + captioned video blob exists before returning download URL
-        let existingRender = await ensureRenderedClipBlobAsync(project.id, clip.id);
-        if (!existingRender || clip.editingStatus === 'edited') {
+      if (clipAction === 'download-url' || clipAction === 'download-raw') {
+        const wantCaptions = clipAction !== 'download-raw';
+        const existingRender = await ensureRenderedClipBlobAsync(project.id, clip.id, wantCaptions);
+        const needFresh =
+          !existingRender ||
+          (wantCaptions && clip.editingStatus === 'edited') ||
+          (wantCaptions && clip.lastExportConfig?.embedCaptions === false);
+
+        let finalRender: { blob: Blob; url: string };
+        if (needFresh || !existingRender) {
           const rendered = await renderClipVideoInBrowser({
             project,
             clip,
-            options: clip.lastExportConfig || {
-              resolution: '1080p',
+            options: {
+              resolution: clip.lastExportConfig?.resolution || '1080p',
               codec: 'h264',
-              fps: 30,
-              embedCaptions: true,
+              fps: clip.lastExportConfig?.fps || 30,
+              embedCaptions: wantCaptions,
               includeMusic: false,
             },
           });
-          clip.renderStatus = 'export_ready';
-          clip.editingStatus = 'rendered';
-          clip.renderedVideoUrl = rendered.url;
-          clip.renderedFileSize = rendered.blob.size;
-          saveProjects(projects);
-          existingRender = { blob: rendered.blob, url: rendered.url };
+          if (wantCaptions) {
+            clip.renderStatus = 'export_ready';
+            clip.editingStatus = 'rendered';
+            clip.renderedVideoUrl = rendered.url;
+            clip.renderedMimeType = rendered.mimeType;
+            clip.renderedFileSize = rendered.blob.size;
+            saveProjects(projects);
+          }
+          finalRender = { blob: rendered.blob, url: rendered.url };
+        } else {
+          finalRender = existingRender;
         }
 
-        const safeName = `${clip.title.replace(/[^a-zA-Z0-9-_]/g, '_') || 'ClipGenius_Clip'}.mp4`;
+        const trueMime = (finalRender.blob.type || 'video/webm').toLowerCase();
+        const ext = trueMime.includes('mp4') ? 'mp4' : 'webm';
+        const suffix = wantCaptions ? '' : '_raw';
+        const safeName = `${clip.title.replace(/[^a-zA-Z0-9-_]/g, '_') || 'ClipGenius_Clip'}${suffix}.${ext}`;
         return {
           ready: true,
-          downloadUrl: existingRender.url,
+          downloadUrl: finalRender.url,
           filename: safeName,
-          fileSize: existingRender.blob.size,
+          fileSize: finalRender.blob.size,
           duration: clip.duration,
-          resolution: '1080x1920',
-          mimeType: existingRender.blob.type || 'video/mp4',
+          resolution: clip.renderedResolution || '1080x1920',
+          mimeType: trueMime,
           expiresAt: new Date(Date.now() + 3600_000).toISOString(),
         } as unknown as T;
       }

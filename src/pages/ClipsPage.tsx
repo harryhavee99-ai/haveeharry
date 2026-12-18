@@ -32,7 +32,7 @@ import type {
   NavPage,
   ProjectRecord,
 } from '../../shared/types.ts';
-import { api } from '../lib/api.ts';
+import { api, isStaticBrowserMode } from '../lib/api.ts';
 import { formatBytes, formatDurationHuman, formatTimecode, isRtlText } from '../lib/format.ts';
 
 interface ClipsPageProps {
@@ -58,6 +58,11 @@ interface ClipsPageProps {
     patch: Partial<HookCandidate>
   ) => Promise<void>;
   onGenerateClipFromHook: (projectId: string, candidateId: string) => Promise<void>;
+  onAnalyzeClipAudioCaptions?: (
+    projectId: string,
+    clipId: string,
+    language?: string
+  ) => Promise<{ alignedSegments: number; wordCount: number }>;
   onNavigate: (page: NavPage) => void;
 }
 
@@ -81,25 +86,33 @@ interface PreviewTarget {
   isRenderedMp4: boolean;
 }
 
+function getClipContainerTag(clip: ClipRecord): 'MP4' | 'WEBM' {
+  const mime = (clip.renderedMimeType || '').toLowerCase();
+  if (mime.includes('webm')) return 'WEBM';
+  if (clip.renderedVideoUrl && clip.renderedVideoUrl.toLowerCase().includes('.webm')) return 'WEBM';
+  return 'MP4';
+}
+
 function getStageLabel(clip: ClipRecord, latestJob?: ExportJob): { text: string; tone: 'ready' | 'busy' | 'error' | 'idle' } {
+  const tag = getClipContainerTag(clip);
   if (latestJob && (latestJob.status === 'queued' || latestJob.status === 'rendering')) {
     if (latestJob.stage === 'validating_mp4') return { text: 'Validating MP4...', tone: 'busy' };
     if (latestJob.stage === 'saving_storage') return { text: 'Saving to storage...', tone: 'busy' };
-    if (latestJob.stage === 'queued' || latestJob.status === 'queued') return { text: 'Queued for MP4...', tone: 'busy' };
-    return { text: `Rendering MP4 ${latestJob.progress}%`, tone: 'busy' };
+    if (latestJob.stage === 'queued' || latestJob.status === 'queued') return { text: 'Queued for render...', tone: 'busy' };
+    return { text: `Rendering ${latestJob.progress}%`, tone: 'busy' };
   }
-  if (clip.renderStatus === 'rendering') return { text: 'Rendering MP4...', tone: 'busy' };
-  if (clip.renderStatus === 'validating') return { text: 'Validating MP4...', tone: 'busy' };
-  if (clip.renderStatus === 'saving') return { text: 'Saving to storage...', tone: 'busy' };
-  if (clip.renderStatus === 'queued') return { text: 'Queued for MP4...', tone: 'busy' };
+  if (clip.renderStatus === 'rendering') return { text: 'Rendering...', tone: 'busy' };
+  if (clip.renderStatus === 'validating') return { text: 'Validating...', tone: 'busy' };
+  if (clip.renderStatus === 'saving') return { text: 'Saving...', tone: 'busy' };
+  if (clip.renderStatus === 'queued') return { text: 'Queued...', tone: 'busy' };
   if (clip.renderStatus === 'failed' || latestJob?.status === 'failed') {
-    return { text: 'MP4 Render Failed', tone: 'error' };
+    return { text: 'Render Failed', tone: 'error' };
   }
   if ((clip.renderStatus === 'export_ready' || clip.renderedVideoUrl) && clip.editingStatus === 'edited') {
-    return { text: 'Captions Edited (Ready to Render 1:1 MP4)', tone: 'idle' };
+    return { text: `Captions Edited (Ready to Render 1:1 ${tag})`, tone: 'idle' };
   }
   if (clip.renderStatus === 'export_ready' || clip.renderedVideoUrl) {
-    return { text: 'Export Ready (Verified 1:1 MP4)', tone: 'ready' };
+    return { text: `Export Ready (${tag})`, tone: 'ready' };
   }
   return { text: 'Not Rendered Yet', tone: 'idle' };
 }
@@ -115,6 +128,7 @@ export function ClipsPage({
   onRenderAllClips,
   onUpdateHookCandidate,
   onGenerateClipFromHook,
+  onAnalyzeClipAudioCaptions,
   onNavigate,
 }: ClipsPageProps) {
   const [activeTab, setActiveTab] = useState<ViewTab>('clips');
@@ -122,11 +136,14 @@ export function ClipsPage({
   const [editingTitleId, setEditingTitleId] = useState<string | null>(null);
   const [titleDraft, setTitleDraft] = useState('');
   const [busyClipId, setBusyClipId] = useState<string | null>(null);
+  const [retranscribingClipId, setRetranscribingClipId] = useState<string | null>(null);
   const [downloadingClipId, setDownloadingClipId] = useState<string | null>(null);
+  const [downloadingRawClipId, setDownloadingRawClipId] = useState<string | null>(null);
   const [downloadingChromaClipId, setDownloadingChromaClipId] = useState<string | null>(null);
-  const [downloadingSrtClipId, setDownloadingSrtClipId] = useState<string | null>(null);
+  const [downloadingSubKey, setDownloadingSubKey] = useState<string | null>(null);
   const [pendingAutoDownloadIds, setPendingAutoDownloadIds] = useState<string[]>([]);
-  const [downloadingZip, setDownloadingZip] = useState(false);
+  const [downloadingZipMode, setDownloadingZipMode] = useState<'captioned' | 'raw' | 'captions_only' | null>(null);
+  const [batchEmbedCaptions, setBatchEmbedCaptions] = useState(true);
   const [renderingAll, setRenderingAll] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -226,6 +243,21 @@ export function ClipsPage({
     }
   };
 
+  const handleDownloadRawClip = async (clip: ClipRecord) => {
+    if (!project) return;
+    setActionError(null);
+    setActionNotice(null);
+    setDownloadingRawClipId(clip.id);
+    try {
+      const result = await api.downloadClipRawClip(project.id, clip.id, clip.title);
+      setActionNotice(`Downloaded Raw Trimmed Clip: ${result.filename} (${formatBytes(result.fileSize)})`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to download raw trimmed clip.');
+    } finally {
+      setDownloadingRawClipId(null);
+    }
+  };
+
   const handleDownloadOnlyCaptionsMp4 = async (clip: ClipRecord) => {
     if (!project) return;
     setActionError(null);
@@ -237,42 +269,73 @@ export function ClipsPage({
         includeAudio: true,
       });
       setActionNotice(
-        `Downloaded Only-Captions Chroma Green MP4: ${result.filename} (${formatBytes(result.fileSize)})`
+        `Downloaded Only-Captions Chroma Green Video: ${result.filename} (${formatBytes(result.fileSize)})`
       );
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to download Only-Captions MP4.');
+      setActionError(err instanceof Error ? err.message : 'Failed to download Only-Captions video.');
     } finally {
       setDownloadingChromaClipId(null);
     }
   };
 
-  const handleDownloadSrt = async (clip: ClipRecord) => {
+  const handleDownloadSubtitle = async (
+    clip: ClipRecord,
+    format: 'srt' | 'vtt' | 'txt' | 'json'
+  ) => {
     if (!project) return;
     setActionError(null);
     setActionNotice(null);
-    setDownloadingSrtClipId(clip.id);
+    const key = `${clip.id}_${format}`;
+    setDownloadingSubKey(key);
     try {
-      const result = await api.downloadClipSubtitleFile(project.id, clip.id, 'srt', clip.title);
+      const result = await api.downloadClipSubtitleFile(project.id, clip.id, format, clip.title, {
+        includeTimestamps: true,
+      });
       setActionNotice(`Downloaded ${result.filename} (${formatBytes(result.fileSize)})`);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to download SRT file.');
+      setActionError(err instanceof Error ? err.message : `Failed to download .${format.toUpperCase()} file.`);
     } finally {
-      setDownloadingSrtClipId(null);
+      setDownloadingSubKey(null);
     }
   };
 
-  const handleDownloadZip = async () => {
+  const handleRetranscribeClip = async (clip: ClipRecord) => {
     if (!project) return;
     setActionError(null);
     setActionNotice(null);
-    setDownloadingZip(true);
+    setRetranscribingClipId(clip.id);
     try {
-      await api.downloadProjectZip(project.id, project.name);
-      setActionNotice('Downloaded ZIP bundle containing verified MP4 clips and SRT subtitles.');
+      const res = onAnalyzeClipAudioCaptions
+        ? await onAnalyzeClipAudioCaptions(project.id, clip.id, project.analysisConfig?.language)
+        : await api.analyzeClipAudioCaptions(project.id, clip.id, project.analysisConfig?.language);
+      setActionNotice(
+        `Re-transcribed "${clip.title}": ${res.alignedSegments} caption lines (${res.wordCount} words) updated without affecting other clips.`
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Single-clip re-transcription failed.');
+    } finally {
+      setRetranscribingClipId(null);
+    }
+  };
+
+  const handleDownloadZip = async (mode: 'captioned' | 'raw' | 'captions_only') => {
+    if (!project) return;
+    setActionError(null);
+    setActionNotice(null);
+    setDownloadingZipMode(mode);
+    try {
+      await api.downloadProjectZip(project.id, project.name, mode);
+      setActionNotice(
+        mode === 'captions_only'
+          ? 'Downloaded Captions-Only ZIP bundle (.SRT, .VTT, .TXT, .JSON, .ASS for every clip).'
+          : mode === 'raw'
+            ? 'Downloaded Raw Trimmed Clips ZIP bundle (without burned captions).'
+            : 'Downloaded Captioned Clips ZIP bundle with SRT subtitles.'
+      );
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'ZIP download failed.');
     } finally {
-      setDownloadingZip(false);
+      setDownloadingZipMode(null);
     }
   };
 
@@ -363,8 +426,8 @@ export function ClipsPage({
         codec: 'h264',
         fps: 30,
         quality: 'excellent',
-        embedCaptions: true,
-        includeMusic: true,
+        embedCaptions: batchEmbedCaptions,
+        includeMusic: batchEmbedCaptions,
       });
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to queue batch render.');
@@ -472,40 +535,96 @@ export function ClipsPage({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           {project.clips.length > 0 && (
-            <button
-              onClick={() => void handleRenderAllHD()}
-              disabled={renderingAll}
-              className="studio-btn-primary inline-flex items-center gap-2 h-10 px-4 rounded-xl text-xs font-semibold text-white whitespace-nowrap disabled:opacity-50"
-            >
-              {renderingAll ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Sparkles className="w-4 h-4 text-[#FEF3C7]" />
-              )}
-              {unrenderedIds.length > 0
-                ? `Render Missing MP4s (${unrenderedIds.length})`
-                : 'Re-Render All in 1080p HD'}
-            </button>
-          )}
+            <>
+              <div className="inline-flex items-center p-0.5 rounded-xl bg-[#0B130F] border border-[#D4AF37]/20">
+                <button
+                  type="button"
+                  onClick={() => setBatchEmbedCaptions(true)}
+                  className={`h-8 px-2.5 rounded-lg text-[11px] font-semibold transition-colors ${
+                    batchEmbedCaptions
+                      ? 'bg-[#059669] text-white'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  With Captions
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBatchEmbedCaptions(false)}
+                  className={`h-8 px-2.5 rounded-lg text-[11px] font-semibold transition-colors ${
+                    !batchEmbedCaptions
+                      ? 'bg-[#D4AF37]/25 text-[#FEF3C7]'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  Raw Trimmed
+                </button>
+              </div>
 
-          {renderedCount > 0 && (
-            <button
-              onClick={() => void handleDownloadZip()}
-              disabled={downloadingZip}
-              className="studio-btn-gold inline-flex items-center gap-2 h-10 px-4 rounded-xl text-xs font-semibold whitespace-nowrap disabled:opacity-50"
-            >
-              {downloadingZip ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Archive className="w-4 h-4" />
-              )}
-              {downloadingZip ? 'Packaging ZIP...' : `Download All ZIP (${renderedCount})`}
-            </button>
+              <button
+                onClick={() => void handleRenderAllHD()}
+                disabled={renderingAll}
+                className="studio-btn-primary inline-flex items-center gap-2 h-10 px-4 rounded-xl text-xs font-semibold text-white whitespace-nowrap disabled:opacity-50"
+              >
+                {renderingAll ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Sparkles className="w-4 h-4 text-[#FEF3C7]" />
+                )}
+                {batchEmbedCaptions
+                  ? unrenderedIds.length > 0
+                    ? `Render Captioned (${unrenderedIds.length})`
+                    : 'Re-Render All Captioned'
+                  : `Render All Raw (${project.clips.length})`}
+              </button>
+
+              <button
+                onClick={() => void handleDownloadZip('captions_only')}
+                disabled={downloadingZipMode !== null}
+                title="Download .SRT, .VTT, .TXT, .JSON, and .ASS captions for all clips in one ZIP"
+                className="inline-flex items-center gap-1.5 h-10 px-3.5 rounded-xl bg-[#0E1913] hover:bg-[#14241B] border border-[#10B981]/35 text-xs font-semibold text-emerald-200 whitespace-nowrap disabled:opacity-50"
+              >
+                {downloadingZipMode === 'captions_only' ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-[#10B981]" />
+                ) : (
+                  <FileText className="w-4 h-4 text-[#10B981]" />
+                )}
+                {downloadingZipMode === 'captions_only' ? 'Packaging Captions...' : 'Captions-Only ZIP'}
+              </button>
+
+              <button
+                onClick={() => void handleDownloadZip(batchEmbedCaptions ? 'captioned' : 'raw')}
+                disabled={downloadingZipMode !== null}
+                className="studio-btn-gold inline-flex items-center gap-2 h-10 px-4 rounded-xl text-xs font-semibold whitespace-nowrap disabled:opacity-50"
+              >
+                {downloadingZipMode === 'captioned' || downloadingZipMode === 'raw' ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Archive className="w-4 h-4" />
+                )}
+                {downloadingZipMode === 'captioned' || downloadingZipMode === 'raw'
+                  ? 'Packaging ZIP...'
+                  : batchEmbedCaptions
+                    ? `Clips + Captions ZIP (${renderedCount || project.clips.length})`
+                    : `Raw Clips ZIP (${project.clips.length})`}
+              </button>
+            </>
           )}
         </div>
       </div>
+
+      {isStaticBrowserMode() && (
+        <div className="px-4 py-2.5 rounded-xl bg-[#0B140F] border border-[#10B981]/25 text-[11px] text-zinc-300 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            <strong className="text-emerald-300">Static Browser Mode (Vercel):</strong>{' '}
+            Video clips export in RAM via browser MediaRecorder ({' '}
+            <code className="text-[#F5C451]">.webm</code> or native{' '}
+            <code className="text-[#F5C451]">.mp4</code> depending on browser codec support). Acoustic silence/energy decode supports files up to 95 MB; larger videos fall back cleanly to transcript timing.
+          </span>
+        </div>
+      )}
 
       {/* View Switcher: Generated Clips vs Hook Intelligence */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
@@ -731,7 +850,9 @@ export function ClipsPage({
                               <span className="text-zinc-500"> · {clip.renderedResolution}</span>
                             ) : null}
                             {fileSize ? (
-                              <span className="text-emerald-400/90"> · {formatBytes(fileSize)} MP4</span>
+                              <span className="text-emerald-400/90">
+                                {' '}· {formatBytes(fileSize)} {getClipContainerTag(clip)}
+                              </span>
                             ) : null}
                           </div>
 
@@ -801,12 +922,12 @@ export function ClipsPage({
                       )}
                     </div>
 
-                    {/* Action Bar: Preview, Download MP4, Only Captions MP4, SRT, Edit, Regenerate, Delete */}
+                    {/* Action Bar: Preview, Clip + Captions, Raw Clip, Only Captions, SRT/VTT/TXT/JSON, Re-Transcribe, Edit, Regenerate, Delete */}
                     <div className="px-4 py-3 border-t border-[#D4AF37]/12 flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           onClick={() => openClipPreview(clip)}
-                          className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-[#0E1913] hover:bg-[#14241B] border border-[#D4AF37]/20 text-xs font-medium text-zinc-100 transition-colors whitespace-nowrap"
+                          className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#0E1913] hover:bg-[#14241B] border border-[#D4AF37]/20 text-xs font-medium text-zinc-100 transition-colors whitespace-nowrap"
                         >
                           <Eye className="w-3.5 h-3.5 text-[#10B981]" />
                           Preview
@@ -817,7 +938,7 @@ export function ClipsPage({
                           disabled={Boolean(isBusy || isEncoding || isDownloading)}
                           className={`${
                             isExportReady ? 'studio-btn-gold' : 'studio-btn-primary text-white'
-                          } inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg text-xs font-semibold whitespace-nowrap disabled:opacity-50`}
+                          } inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-xs font-semibold whitespace-nowrap disabled:opacity-50`}
                         >
                           {isDownloading || isEncoding ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -825,47 +946,81 @@ export function ClipsPage({
                             <Download className="w-3.5 h-3.5" />
                           )}
                           {isDownloading
-                            ? 'Downloading MP4...'
+                            ? `Downloading ${getClipContainerTag(clip)}...`
                             : isEncoding
                               ? stageInfo.text
                               : isExportReady
-                                ? 'Download MP4'
-                                : 'Render & Download MP4'}
+                                ? `Clip + Captions (${getClipContainerTag(clip)})`
+                                : 'Render Clip + Captions'}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => void handleDownloadRawClip(clip)}
+                          disabled={downloadingRawClipId === clip.id || Boolean(isBusy || isEncoding)}
+                          title="Download clean trimmed clip without burned-in captions"
+                          className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#0E1913] hover:bg-[#14241B] border border-[#D4AF37]/25 text-xs font-medium text-[#FEF3C7] transition-colors whitespace-nowrap disabled:opacity-50"
+                        >
+                          {downloadingRawClipId === clip.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#F5C451]" />
+                          ) : (
+                            <Film className="w-3.5 h-3.5 text-[#F5C451]" />
+                          )}
+                          {downloadingRawClipId === clip.id ? 'Trimming Raw...' : 'Raw Clip (No Captions)'}
                         </button>
 
                         <button
                           type="button"
                           onClick={() => void handleDownloadOnlyCaptionsMp4(clip)}
                           disabled={downloadingChromaClipId === clip.id}
-                          title="Download ONLY the animated captions on a Chroma Green Screen (#00FF00) MP4 video"
-                          className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-[#071910] hover:bg-[#0D291A] border border-[#22C55E]/45 text-xs font-semibold text-[#4ADE80] transition-colors whitespace-nowrap disabled:opacity-50"
+                          title="Download ONLY the animated captions on a Chroma Green Screen (#00FF00) video"
+                          className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#071910] hover:bg-[#0D291A] border border-[#22C55E]/45 text-xs font-semibold text-[#4ADE80] transition-colors whitespace-nowrap disabled:opacity-50"
                         >
                           {downloadingChromaClipId === clip.id ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin text-[#4ADE80]" />
                           ) : (
                             <span className="w-2 h-2 rounded-full bg-[#00FF00]" />
                           )}
-                          {downloadingChromaClipId === clip.id ? 'Rendering Captions MP4...' : 'Only Captions MP4'}
+                          {downloadingChromaClipId === clip.id ? 'Rendering...' : 'Only Captions'}
                         </button>
+
+                        {(['srt', 'vtt', 'txt', 'json'] as const).map((fmt) => {
+                          const k = `${clip.id}_${fmt}`;
+                          return (
+                            <button
+                              key={fmt}
+                              type="button"
+                              onClick={() => void handleDownloadSubtitle(clip, fmt)}
+                              disabled={downloadingSubKey !== null}
+                              title={`Download .${fmt.toUpperCase()} captions for this clip`}
+                              className="inline-flex items-center gap-1 h-8 px-2 rounded-lg bg-[#0E1913] hover:bg-[#14241B] border border-[#D4AF37]/20 text-[11px] font-medium text-zinc-200 transition-colors whitespace-nowrap disabled:opacity-50"
+                            >
+                              {downloadingSubKey === k ? (
+                                <Loader2 className="w-3 h-3 animate-spin text-[#F5C451]" />
+                              ) : null}
+                              .{fmt.toUpperCase()}
+                            </button>
+                          );
+                        })}
 
                         <button
                           type="button"
-                          onClick={() => void handleDownloadSrt(clip)}
-                          disabled={downloadingSrtClipId === clip.id}
-                          title="Download voiceover-synced .SRT subtitle file"
-                          className="inline-flex items-center gap-1.5 h-9 px-2.5 rounded-lg bg-[#0E1913] hover:bg-[#14241B] border border-[#D4AF37]/25 text-xs font-medium text-zinc-200 transition-colors whitespace-nowrap disabled:opacity-50"
+                          onClick={() => void handleRetranscribeClip(clip)}
+                          disabled={retranscribingClipId === clip.id || Boolean(isBusy || isEncoding)}
+                          title="Re-transcribe only this clip's audio window without resetting other clips"
+                          className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#059669]/18 hover:bg-[#059669]/30 border border-[#10B981]/35 text-xs font-medium text-emerald-200 transition-colors whitespace-nowrap disabled:opacity-50"
                         >
-                          {downloadingSrtClipId === clip.id ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#F5C451]" />
+                          {retranscribingClipId === clip.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#10B981]" />
                           ) : (
-                            <FileText className="w-3.5 h-3.5 text-[#F5C451]" />
+                            <Sparkles className="w-3.5 h-3.5 text-[#10B981]" />
                           )}
-                          SRT
+                          {retranscribingClipId === clip.id ? 'Re-Transcribing...' : 'Re-Transcribe Clip'}
                         </button>
 
                         <button
                           onClick={() => onEditClip(clip.id)}
-                          className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-[#0E1913] hover:bg-[#14241B] border border-[#D4AF37]/20 text-xs font-medium text-white transition-colors whitespace-nowrap"
+                          className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#0E1913] hover:bg-[#14241B] border border-[#D4AF37]/20 text-xs font-medium text-white transition-colors whitespace-nowrap"
                         >
                           <SlidersHorizontal className="w-3.5 h-3.5 text-[#F5C451]" />
                           Edit
@@ -877,7 +1032,7 @@ export function ClipsPage({
                           onClick={() => void handleRegenerate(clip.id)}
                           disabled={Boolean(isBusy || isEncoding)}
                           title="Ask AI to select a fresh alternate moment"
-                          className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-zinc-300 transition-colors whitespace-nowrap disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-zinc-300 transition-colors whitespace-nowrap disabled:opacity-50"
                         >
                           {isBusy ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -889,7 +1044,7 @@ export function ClipsPage({
                         <button
                           onClick={() => void onDeleteClip(project.id, clip.id)}
                           aria-label="Delete clip"
-                          className="h-9 w-9 flex items-center justify-center rounded-lg text-zinc-500 hover:text-red-400 hover:bg-red-500/10 transition-colors"
+                          className="h-8 w-8 flex items-center justify-center rounded-lg text-zinc-500 hover:text-red-400 hover:bg-red-500/10 transition-colors"
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>

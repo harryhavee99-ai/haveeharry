@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   AlertCircle,
   FileText,
+  Film,
   UploadCloud,
   X,
 } from 'lucide-react';
@@ -21,7 +22,7 @@ import type {
   ProjectRecord,
   SystemCapabilities,
 } from '../../shared/types.ts';
-import { api } from '../lib/api.ts';
+import { api, isStaticBrowserMode } from '../lib/api.ts';
 import { formatBytes, formatDurationHuman, formatRelativeDate } from '../lib/format.ts';
 
 interface ExportCenterPageProps {
@@ -72,9 +73,10 @@ export function ExportCenterPage({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [downloadingClipId, setDownloadingClipId] = useState<string | null>(null);
+  const [downloadingRawClipId, setDownloadingRawClipId] = useState<string | null>(null);
   const [downloadingChromaClipId, setDownloadingChromaClipId] = useState<string | null>(null);
   const [downloadingSubKey, setDownloadingSubKey] = useState<string | null>(null);
-  const [downloadingZip, setDownloadingZip] = useState(false);
+  const [downloadingZipMode, setDownloadingZipMode] = useState<'captioned' | 'raw' | 'captions_only' | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
 
@@ -169,6 +171,20 @@ export function ExportCenterPage({
     }
   };
 
+  const handleDownloadRawClip = async (clip: ProjectRecord['clips'][number]) => {
+    setDownloadError(null);
+    setDownloadNotice(null);
+    setDownloadingRawClipId(clip.id);
+    try {
+      const res = await api.downloadClipRawClip(project.id, clip.id, clip.title);
+      setDownloadNotice(`Downloaded Raw Trimmed Clip: ${res.filename} (${formatBytes(res.fileSize)})`);
+    } catch (err) {
+      setDownloadError(err instanceof Error ? err.message : 'Raw clip download failed.');
+    } finally {
+      setDownloadingRawClipId(null);
+    }
+  };
+
   const handleDownloadChromaMp4 = async (clipId: string, clipTitle: string) => {
     setDownloadError(null);
     setDownloadNotice(null);
@@ -180,10 +196,10 @@ export function ExportCenterPage({
         resolution: options.resolution,
       });
       setDownloadNotice(
-        `Downloaded Only-Captions Chroma Green MP4: ${res.filename} (${formatBytes(res.fileSize)})`
+        `Downloaded Only-Captions Chroma Green Video: ${res.filename} (${formatBytes(res.fileSize)})`
       );
     } catch (err) {
-      setDownloadError(err instanceof Error ? err.message : 'Only-Captions MP4 download failed.');
+      setDownloadError(err instanceof Error ? err.message : 'Only-Captions download failed.');
     } finally {
       setDownloadingChromaClipId(null);
     }
@@ -210,17 +226,23 @@ export function ExportCenterPage({
     }
   };
 
-  const handleDownloadZip = async () => {
+  const handleDownloadZip = async (mode: 'captioned' | 'raw' | 'captions_only') => {
     setDownloadError(null);
     setDownloadNotice(null);
-    setDownloadingZip(true);
+    setDownloadingZipMode(mode);
     try {
-      await api.downloadProjectZip(project.id, project.name);
-      setDownloadNotice('Downloaded ZIP bundle containing verified MP4 clips and SRT subtitle files.');
+      await api.downloadProjectZip(project.id, project.name, mode);
+      setDownloadNotice(
+        mode === 'captions_only'
+          ? 'Downloaded Captions-Only ZIP bundle (.SRT, .VTT, .TXT, .JSON, .ASS for all clips).'
+          : mode === 'raw'
+            ? 'Downloaded Raw Trimmed Clips ZIP bundle (clean clips without burned-in captions).'
+            : 'Downloaded Captioned Clips ZIP bundle with SRT subtitles.'
+      );
     } catch (err) {
       setDownloadError(err instanceof Error ? err.message : 'ZIP download failed.');
     } finally {
-      setDownloadingZip(false);
+      setDownloadingZipMode(null);
     }
   };
 
@@ -231,24 +253,59 @@ export function ExportCenterPage({
         <div>
           <h1 className="font-display text-2xl font-bold text-white">Export Center</h1>
           <p className="mt-1 text-xs text-zinc-400">
-            {project.name} · Real FFmpeg MP4 encoding (H.264 / yuv420p / AAC 48kHz / faststart) with automatic FFprobe validation.
+            {project.name} ·{' '}
+            {isStaticBrowserMode()
+              ? 'Browser-based Canvas + MediaRecorder export (honest .webm / .mp4 container matching browser codec).'
+              : 'Real FFmpeg MP4 encoding (H.264 / yuv420p / AAC 48kHz / faststart) with automatic FFprobe validation.'}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          {renderedClipsCount > 0 && (
-            <button
-              onClick={() => void handleDownloadZip()}
-              disabled={downloadingZip}
-              className="studio-btn-gold inline-flex items-center gap-2 h-10 px-4 rounded-lg text-xs font-semibold whitespace-nowrap disabled:opacity-50"
-            >
-              {downloadingZip ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Archive className="w-4 h-4" />
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {project.clips.length > 0 && (
+            <>
+              <button
+                onClick={() => void handleDownloadZip('captions_only')}
+                disabled={downloadingZipMode !== null}
+                className="inline-flex items-center gap-1.5 h-10 px-3.5 rounded-lg bg-[#0E1913] hover:bg-[#14241B] border border-[#10B981]/35 text-xs font-semibold text-emerald-200 whitespace-nowrap disabled:opacity-50"
+              >
+                {downloadingZipMode === 'captions_only' ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-[#10B981]" />
+                ) : (
+                  <FileText className="w-4 h-4 text-[#10B981]" />
+                )}
+                {downloadingZipMode === 'captions_only' ? 'Packaging...' : 'Captions-Only ZIP'}
+              </button>
+
+              <button
+                onClick={() => void handleDownloadZip('raw')}
+                disabled={downloadingZipMode !== null}
+                className="inline-flex items-center gap-1.5 h-10 px-3.5 rounded-lg bg-[#0E1913] hover:bg-[#14241B] border border-[#D4AF37]/25 text-xs font-semibold text-[#FEF3C7] whitespace-nowrap disabled:opacity-50"
+              >
+                {downloadingZipMode === 'raw' ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-[#F5C451]" />
+                ) : (
+                  <Film className="w-4 h-4 text-[#F5C451]" />
+                )}
+                {downloadingZipMode === 'raw' ? 'Packaging...' : `Raw Clips ZIP (${project.clips.length})`}
+              </button>
+
+              {(renderedClipsCount > 0 || isStaticBrowserMode()) && (
+                <button
+                  onClick={() => void handleDownloadZip('captioned')}
+                  disabled={downloadingZipMode !== null}
+                  className="studio-btn-gold inline-flex items-center gap-2 h-10 px-4 rounded-lg text-xs font-semibold whitespace-nowrap disabled:opacity-50"
+                >
+                  {downloadingZipMode === 'captioned' ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Archive className="w-4 h-4" />
+                  )}
+                  {downloadingZipMode === 'captioned'
+                    ? 'Building ZIP...'
+                    : `Captioned ZIP (${renderedClipsCount || project.clips.length})`}
+                </button>
               )}
-              {downloadingZip ? 'Building ZIP...' : `Download All as ZIP (${renderedClipsCount})`}
-            </button>
+            </>
           )}
 
           <button
@@ -265,6 +322,15 @@ export function ExportCenterPage({
           </button>
         </div>
       </div>
+
+      {isStaticBrowserMode() && (
+        <div className="px-4 py-2.5 rounded-xl bg-[#0B140F] border border-[#10B981]/25 text-[11px] text-zinc-300">
+          <strong className="text-emerald-300">Browser / Vercel Export Limits:</strong>{' '}
+          Exports run inside your browser using Canvas + MediaRecorder in RAM (files export as{' '}
+          <code className="text-[#F5C451]">.webm</code> or native{' '}
+          <code className="text-[#F5C451]">.mp4</code> matching your browser codec, and long high-resolution videos use more browser memory). For multi-gigabyte H.264/AAC FFmpeg batch renders, run with the Node backend server.
+        </div>
+      )}
 
       {downloadError && (
         <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-red-500/12 border border-red-500/35 text-xs text-red-200">
@@ -290,8 +356,37 @@ export function ExportCenterPage({
         </div>
       )}
 
-      {/* Export Encoding Settings */}
-      <div className="p-5 rounded-2xl studio-panel grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-4">
+      {/* Export Mode Preset Bar + Encoding Settings */}
+      <div className="p-5 rounded-2xl studio-panel space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#D4AF37]/12">
+          <span className="text-xs font-semibold text-zinc-200">Batch Render Mode</span>
+          <div className="inline-flex items-center p-1 rounded-xl bg-[#070E0A] border border-[#D4AF37]/20">
+            <button
+              type="button"
+              onClick={() => setOptions((o) => ({ ...o, embedCaptions: true }))}
+              className={`h-8 px-3 rounded-lg text-xs font-semibold transition-colors ${
+                options.embedCaptions
+                  ? 'bg-[#059669] text-white'
+                  : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              Clip + Burned Captions
+            </button>
+            <button
+              type="button"
+              onClick={() => setOptions((o) => ({ ...o, embedCaptions: false, includeMusic: false }))}
+              className={`h-8 px-3 rounded-lg text-xs font-semibold transition-colors ${
+                !options.embedCaptions
+                  ? 'bg-[#D4AF37]/25 text-[#FEF3C7]'
+                  : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              Raw Trimmed Clips (No Captions)
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-4">
         <div>
           <label className="block text-xs font-medium text-zinc-400 mb-1.5">Resolution</label>
           <select
@@ -381,6 +476,7 @@ export function ExportCenterPage({
             className="accent-[#10B981] w-4 h-4"
           />
         </label>
+        </div>
       </div>
 
       {/* Clips Export Table */}
@@ -559,11 +655,26 @@ export function ExportCenterPage({
                   </button>
 
                   <button
+                    type="button"
+                    onClick={() => void handleDownloadRawClip(clip)}
+                    disabled={downloadingRawClipId === clip.id || Boolean(isRendering)}
+                    title="Download clean trimmed clip without burned captions"
+                    className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[#0E1913] hover:bg-[#14241B] border border-[#D4AF37]/25 text-xs font-medium text-[#FEF3C7] whitespace-nowrap disabled:opacity-50"
+                  >
+                    {downloadingRawClipId === clip.id ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#F5C451]" />
+                    ) : (
+                      <Film className="w-3.5 h-3.5 text-[#F5C451]" />
+                    )}
+                    {downloadingRawClipId === clip.id ? 'Trimming Raw...' : 'Raw Clip'}
+                  </button>
+
+                  <button
                     onClick={() => void onExportSingle(project.id, clip.id, options)}
                     disabled={Boolean(isRendering)}
                     className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#0E1913] hover:bg-[#14241B] border border-[#D4AF37]/22 text-xs font-medium text-white disabled:opacity-40 whitespace-nowrap"
                   >
-                    {isReady ? 'Re-Render' : 'Render MP4'}
+                    {isReady ? 'Re-Render' : 'Render'}
                   </button>
 
                   <button
@@ -580,9 +691,16 @@ export function ExportCenterPage({
                       ? clip.editingStatus === 'edited' || !isReady
                         ? 'Rendering & Downloading...'
                         : 'Downloading...'
-                      : clip.editingStatus === 'edited' || !isReady
-                        ? 'Render & Download 1:1 MP4'
-                        : 'Download MP4'}
+                      : (() => {
+                          const extTag =
+                            (clip.renderedMimeType || '').toLowerCase().includes('webm') ||
+                            (clip.renderedVideoUrl || '').toLowerCase().includes('.webm')
+                              ? 'WebM'
+                              : 'MP4';
+                          return clip.editingStatus === 'edited' || !isReady
+                            ? `Render & Download 1:1 ${extTag}`
+                            : `Download ${extTag}`;
+                        })()}
                   </button>
                 </div>
               </div>

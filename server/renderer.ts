@@ -56,6 +56,11 @@ export function resolveClipMp4Path(project: ProjectRecord, clip: ClipRecord): st
   return fullPath;
 }
 
+export function resolveClipRawMp4Path(project: ProjectRecord, clip: ClipRecord): string {
+  const clipDir = path.join(store.getProjectDir(project.id), 'clips', clip.id);
+  return path.join(clipDir, `raw_${clip.id.slice(0, 8)}.mp4`);
+}
+
 /**
  * Builds a clean, filesystem- and browser-safe MP4 download filename.
  */
@@ -68,6 +73,16 @@ export function buildClipDownloadFilename(clip: ClipRecord): string {
       .slice(0, 60) || 'ClipGenius_Clip';
   const resTag = clip.lastExportConfig?.resolution ?? '1080p';
   return `${safeTitle}_${resTag}.mp4`;
+}
+
+export function buildRawClipDownloadFilename(clip: ClipRecord): string {
+  const safeTitle =
+    clip.title
+      .replace(/[^a-zA-Z0-9-_ ]/g, '')
+      .trim()
+      .replace(/\s+/g, '_')
+      .slice(0, 56) || 'ClipGenius_Clip';
+  return `${safeTitle}_raw_trimmed.mp4`;
 }
 
 /**
@@ -1461,12 +1476,212 @@ export async function renderClipWithFFmpeg(params: {
 }
 
 /**
- * Bundles all verified, export-ready rendered MP4 clips for a project into a real downloadable ZIP archive.
+ * Renders a clean Raw Trimmed MP4 clip (exact [clip.startTime, clip.endTime] trim & framing without burned-in captions or hook cards)
+ * into a dedicated raw_*.mp4 path so captioned exports are never overwritten.
+ */
+export async function renderRawTrimmedClipMp4(params: {
+  project: ProjectRecord;
+  clip: ClipRecord;
+}): Promise<{ filePath: string; fileSize: number }> {
+  const { project, clip } = params;
+  if (!project.sourcePath || !fs.existsSync(project.sourcePath) || !project.metadata) {
+    throw new Error('Source media file is missing.');
+  }
+
+  const clipDir = path.resolve(store.getProjectDir(project.id), 'clips', clip.id);
+  fs.mkdirSync(clipDir, { recursive: true });
+  const outPath = resolveClipRawMp4Path(project, clip);
+  const tmpOutPath = path.resolve(clipDir, `raw_${Date.now()}.tmp.mp4`);
+
+  const clipDur = Math.max(1, Number((clip.endTime - clip.startTime).toFixed(3)));
+  const isFullVideo =
+    Boolean(clip.isFullVideoCaption) ||
+    (clip.startTime <= 0.05 && clip.endTime >= (project.metadata.duration || clipDur) - 0.15);
+  const isAudioOnly = isAudioProject(project);
+  const inW = project.metadata.width || 1920;
+  const inH = project.metadata.height || 1080;
+  const preserveOrig = Boolean(clip.preserveOriginalVideo || clip.framing.aspectRatio === 'original');
+  const effAspect: AspectRatio = preserveOrig ? 'original' : clip.framing.aspectRatio;
+  const effRes: ExportResolution = preserveOrig ? 'original' : (clip.lastExportConfig?.resolution ?? '1080p');
+  const { width: outW, height: outH } = getOutputDimensions(effAspect, effRes, inW, inH);
+
+  const srcAudioCodec = (project.metadata.audioCodec || 'none').toLowerCase();
+  const hasSourceAudio = srcAudioCodec !== 'none';
+
+  const seekArgs = isFullVideo
+    ? ['-i', project.sourcePath]
+    : ['-accurate_seek', '-ss', clip.startTime.toFixed(3), '-t', clipDur.toFixed(3), '-i', project.sourcePath];
+
+  const vfParts: string[] = [];
+  if (!isAudioOnly && !preserveOrig) {
+    const targetRatio = outW / outH;
+    const srcRatio = inW / inH;
+    const zoom = Math.max(1, Math.min(2.4, clip.framing.zoom || 1));
+    let cropW = inW;
+    let cropH = inH;
+    if (Math.abs(srcRatio - targetRatio) > 0.02) {
+      if (srcRatio > targetRatio) {
+        cropW = Math.round(inH * targetRatio);
+      } else {
+        cropH = Math.round(inW / targetRatio);
+      }
+    }
+    cropW = Math.max(64, Math.min(inW, Math.round(cropW / zoom)));
+    cropH = Math.max(64, Math.min(inH, Math.round(cropH / zoom)));
+    cropW = Math.max(64, cropW - (cropW % 2));
+    cropH = Math.max(64, cropH - (cropH % 2));
+    let rawFocalX = clip.framing.manualX ?? 0.5;
+    let rawFocalY = clip.framing.manualY ?? 0.45;
+    if (clip.framing.mode !== 'manual' && clip.framing.focalKeyframes.length > 0) {
+      rawFocalX =
+        clip.framing.focalKeyframes.reduce((acc, k) => acc + k.x, 0) / clip.framing.focalKeyframes.length;
+      rawFocalY =
+        clip.framing.focalKeyframes.reduce((acc, k) => acc + k.y, 0) / clip.framing.focalKeyframes.length;
+    }
+    const focalX = Math.max(0, Math.min(1, rawFocalX));
+    const focalY = Math.max(0, Math.min(1, rawFocalY));
+    const cropX = Math.round(Math.max(0, Math.min(inW - cropW, focalX * inW - cropW / 2)));
+    const cropY = Math.round(Math.max(0, Math.min(inH - cropH, focalY * inH - cropH / 2)));
+    if (cropW !== inW || cropH !== inH || cropX !== 0 || cropY !== 0) {
+      vfParts.push(`crop=${cropW}:${cropH}:${cropX}:${cropY}`);
+    }
+    if (cropW !== outW || cropH !== outH) {
+      vfParts.push(`scale=${outW}:${outH}:flags=lanczos`);
+    }
+  } else if (!isAudioOnly && (inW % 2 !== 0 || inH % 2 !== 0)) {
+    vfParts.push(`scale=${outW}:${outH}:flags=lanczos`);
+  }
+
+  const inputs: string[] = isAudioOnly
+    ? [
+        '-f',
+        'lavfi',
+        '-i',
+        `color=c=0x081510:s=${outW}x${outH}:r=30:d=${clipDur.toFixed(3)}`,
+        ...seekArgs,
+      ]
+    : seekArgs;
+
+  const audioMap = isAudioOnly ? (hasSourceAudio ? ['-map', '0:v:0', '-map', '1:a:0?'] : ['-map', '0:v:0', '-an']) : ['-map', '0:v:0', ...(hasSourceAudio ? ['-map', '0:a:0?'] : ['-an'])];
+
+  const args: string[] = [
+    '-loglevel',
+    'error',
+    '-y',
+    ...inputs,
+    ...audioMap,
+    ...(vfParts.length > 0 ? ['-vf', vfParts.join(',')] : []),
+    '-c:v',
+    'libx264',
+    '-preset',
+    'fast',
+    '-crf',
+    '18',
+    '-pix_fmt',
+    'yuv420p',
+    ...(hasSourceAudio ? ['-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2'] : []),
+    '-movflags',
+    '+faststart',
+    '-f',
+    'mp4',
+    tmpOutPath,
+  ];
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const proc = spawn(FFMPEG_BIN, args);
+      let stderrTail = '';
+      proc.stderr.on('data', (d: Buffer) => {
+        stderrTail = (stderrTail + d.toString()).slice(-1500);
+      });
+      proc.on('close', (code) => {
+        if (code === 0 && fs.existsSync(tmpOutPath) && fs.statSync(tmpOutPath).size > 0) {
+          resolve();
+        } else {
+          reject(new Error(`FFmpeg raw trim failed (code ${code}): ${stderrTail.slice(-300)}`));
+        }
+      });
+      proc.on('error', reject);
+    });
+
+    await validateRenderedMp4WithFFprobe(tmpOutPath, hasSourceAudio);
+    fs.renameSync(tmpOutPath, outPath);
+    const stat = fs.statSync(outPath);
+    return { filePath: outPath, fileSize: stat.size };
+  } catch (err) {
+    if (fs.existsSync(tmpOutPath)) fs.rmSync(tmpOutPath, { force: true });
+    throw err;
+  }
+}
+
+/**
+ * Bundles project clips or captions-only files into a real downloadable ZIP archive.
+ * Supports mode = 'captioned' (default), 'raw' (clean trimmed clips without captions), or 'captions_only' (.srt/.vtt/.txt/.json/.ass).
  */
 export async function streamProjectClipsZip(
   project: ProjectRecord,
-  writableStream: NodeJS.WritableStream
+  writableStream: NodeJS.WritableStream,
+  mode: 'captioned' | 'raw' | 'captions_only' = 'captioned'
 ): Promise<void> {
+  const archive = archiver('zip', { zlib: { level: mode === 'captions_only' ? 6 : 1 } });
+  archive.pipe(writableStream);
+
+  const safePrefix = (clip: ClipRecord, idx: number) => {
+    const safeTitle =
+      clip.title
+        .replace(/[^a-zA-Z0-9-_ ]/g, '')
+        .trim()
+        .replace(/\s+/g, '_')
+        .slice(0, 48) || `clip_${idx + 1}`;
+    return `${String(idx + 1).padStart(2, '0')}_${safeTitle}`;
+  };
+
+  if (mode === 'captions_only') {
+    let added = 0;
+    for (let i = 0; i < project.clips.length; i++) {
+      const clip = project.clips[i];
+      const prefix = safePrefix(clip, i);
+      const srt = generateSrtSubtitles(project, clip);
+      if (!srt.trim()) continue;
+      archive.append(srt, { name: `${prefix}.srt` });
+      archive.append(generateVttSubtitles(project, clip), { name: `${prefix}.vtt` });
+      archive.append(generateTxtTranscript(project, clip, true), { name: `${prefix}.txt` });
+      archive.append(generateJsonTranscript(project, clip), { name: `${prefix}.json` });
+      const outW = project.metadata?.width || 1080;
+      const outH = project.metadata?.height || 1920;
+      await ensureCaptionFontCached(clip.captionStyle.fontFamily);
+      archive.append(generateAssSubtitles(project, clip, outW, outH), { name: `${prefix}.ass` });
+      added++;
+    }
+    if (added === 0) {
+      throw new Error('No captions available yet for any clip. Generate captions first.');
+    }
+    await archive.finalize();
+    return;
+  }
+
+  if (mode === 'raw') {
+    let added = 0;
+    for (let i = 0; i < project.clips.length; i++) {
+      const clip = project.clips[i];
+      const prefix = safePrefix(clip, i);
+      let rawPath = resolveClipRawMp4Path(project, clip);
+      if (!fs.existsSync(rawPath) || fs.statSync(rawPath).size === 0) {
+        const rendered = await renderRawTrimmedClipMp4({ project, clip });
+        rawPath = rendered.filePath;
+      }
+      if (fs.existsSync(rawPath) && fs.statSync(rawPath).size > 0) {
+        archive.file(rawPath, { name: `${prefix}_raw.mp4` });
+        added++;
+      }
+    }
+    if (added === 0) {
+      throw new Error('No clips available to trim for ZIP export.');
+    }
+    await archive.finalize();
+    return;
+  }
+
   const readyEntries: Array<{ clip: ClipRecord; fullPath: string; index: number }> = [];
   for (let i = 0; i < project.clips.length; i++) {
     const clip = project.clips[i];
@@ -1481,21 +1696,12 @@ export async function streamProjectClipsZip(
     throw new Error('No verified MP4 clips are ready yet. Render at least one clip before downloading the ZIP bundle.');
   }
 
-  const archive = archiver('zip', { zlib: { level: 1 } }); // MP4 is already compressed; fast level 1 avoids CPU overhead
-  archive.pipe(writableStream);
-
   for (const entry of readyEntries) {
-    const safeTitle =
-      entry.clip.title
-        .replace(/[^a-zA-Z0-9-_ ]/g, '')
-        .trim()
-        .replace(/\s+/g, '_')
-        .slice(0, 48) || `clip_${entry.index + 1}`;
-    const prefix = String(entry.index + 1).padStart(2, '0');
-    archive.file(entry.fullPath, { name: `${prefix}_${safeTitle}.mp4` });
+    const prefix = safePrefix(entry.clip, entry.index);
+    archive.file(entry.fullPath, { name: `${prefix}.mp4` });
     const srtContent = generateSrtSubtitles(project, entry.clip);
     if (srtContent.trim()) {
-      archive.append(srtContent, { name: `${prefix}_${safeTitle}.srt` });
+      archive.append(srtContent, { name: `${prefix}.srt` });
     }
   }
 

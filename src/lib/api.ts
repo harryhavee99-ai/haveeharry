@@ -26,12 +26,15 @@ import {
   formatTxtCanonical,
   formatVttCanonical,
 } from '../../shared/captionSync.ts';
+import { buildZipBlob, type ZipEntryInput } from './zipBuilder.ts';
 import {
   getPersistedAiModel,
   isAudioFilenameOrMime,
   normalizeGeminiModelId,
   resolveMediaMimeType,
 } from '../../shared/presets.ts';
+
+export { isStaticBrowserMode };
 
 class ApiResponseError extends Error {
   status: number;
@@ -698,12 +701,20 @@ export const api = {
       throw new Error('Downloaded MP4 file was empty (0 bytes). Please re-render the clip.');
     }
 
-    const mp4Blob = blob.type === 'video/mp4' ? blob : new Blob([blob], { type: 'video/mp4' });
-    const objectUrl = URL.createObjectURL(mp4Blob);
+    const resolvedMime = (blob.type || info.mimeType || 'video/mp4').toLowerCase();
+    const isWebm = resolvedMime.includes('webm');
+    const finalMime = isWebm ? 'video/webm' : 'video/mp4';
+    const rawName = info.filename || 'ClipGenius_Clip';
+    const finalFilename = isWebm
+      ? rawName.replace(/\.(mp4|webm)$/i, '') + '.webm'
+      : rawName.replace(/\.(mp4|webm)$/i, '') + '.mp4';
+
+    const typedBlob = blob.type === finalMime ? blob : new Blob([blob], { type: finalMime });
+    const objectUrl = URL.createObjectURL(typedBlob);
     try {
       const link = document.createElement('a');
       link.href = objectUrl;
-      link.download = info.filename || 'ClipGenius_Clip.mp4';
+      link.download = finalFilename;
       link.rel = 'noopener';
       document.body.appendChild(link);
       link.click();
@@ -712,7 +723,77 @@ export const api = {
       setTimeout(() => URL.revokeObjectURL(objectUrl), 15_000);
     }
 
-    return { filename: info.filename, fileSize: blob.size };
+    return { filename: finalFilename, fileSize: blob.size };
+  },
+
+  downloadClipRawClip: async (
+    projectId: string,
+    clipId: string,
+    fallbackName = 'ClipGenius_Raw_Clip'
+  ): Promise<{ filename: string; fileSize: number }> => {
+    if (isStaticBrowserMode()) {
+      const info = await handleBrowserFallbackRequest<{
+        ready: boolean;
+        downloadUrl: string;
+        filename: string;
+        fileSize: number;
+        mimeType: string;
+      }>(`/api/projects/${projectId}/clips/${clipId}/download-raw`, { method: 'GET' });
+      const res = await fetch(info.downloadUrl);
+      const blob = await res.blob();
+      if (!blob || blob.size === 0) {
+        throw new Error('Rendered raw trimmed clip was empty.');
+      }
+      const isWebm = (blob.type || info.mimeType || '').toLowerCase().includes('webm');
+      const ext = isWebm ? 'webm' : 'mp4';
+      const base = (info.filename || fallbackName).replace(/\.(mp4|webm)$/i, '');
+      const filename = base.endsWith('_raw') ? `${base}.${ext}` : `${base}_raw.${ext}`;
+      const link = document.createElement('a');
+      link.href = info.downloadUrl;
+      link.download = filename;
+      link.rel = 'noopener';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      return { filename, fileSize: blob.size };
+    }
+
+    const res = await fetch(`/api/projects/${projectId}/clips/${clipId}/download-raw`, {
+      method: 'GET',
+      credentials: 'include',
+      cache: 'no-store',
+    });
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!res.ok) {
+      const errText = await res.text();
+      throw classifyResponseError(res.status, errText, `Raw clip download failed (${res.status})`, res.url);
+    }
+    if (contentType.includes('text/html') || contentType.includes('application/json')) {
+      const errText = await res.text();
+      throw classifyResponseError(res.status, errText, 'Server did not return a valid MP4 stream.', res.url);
+    }
+    const blob = await res.blob();
+    if (!blob || blob.size === 0) {
+      throw new Error('Downloaded raw clip MP4 was empty.');
+    }
+    const disp = res.headers.get('content-disposition') || '';
+    const match = disp.match(/filename="?([^"]+)"?/i);
+    const filename =
+      match?.[1] || `${fallbackName.replace(/[^a-zA-Z0-9-_]/g, '_') || 'clip'}_raw_trimmed.mp4`;
+    const mp4Blob = blob.type === 'video/mp4' ? blob : new Blob([blob], { type: 'video/mp4' });
+    const objectUrl = URL.createObjectURL(mp4Blob);
+    try {
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = filename;
+      link.rel = 'noopener';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 15_000);
+    }
+    return { filename, fileSize: blob.size };
   },
 
   downloadClipSoftSubMp4: async (
@@ -728,7 +809,7 @@ export const api = {
         clip,
         options: { resolution: 'original', codec: 'h264', fps: 30, embedCaptions: true, includeMusic: false },
       });
-      const filename = `${fallbackName.replace(/[^a-zA-Z0-9-_]/g, '_') || 'video'}_captioned.mp4`;
+      const filename = `${fallbackName.replace(/[^a-zA-Z0-9-_]/g, '_') || 'video'}_captioned.${rendered.extension}`;
       const link = document.createElement('a');
       link.href = rendered.url;
       link.download = filename;
@@ -803,7 +884,7 @@ export const api = {
           includeMusic: false,
         },
       });
-      const filename = `${fallbackName.replace(/[^a-zA-Z0-9-_]/g, '_') || 'captions'}_chroma_green_captions.mp4`;
+      const filename = `${fallbackName.replace(/[^a-zA-Z0-9-_]/g, '_') || 'captions'}_chroma_green_captions.${rendered.extension}`;
       try {
         const link = document.createElement('a');
         link.href = rendered.url;
@@ -985,24 +1066,97 @@ export const api = {
     return { filename, fileSize: blob.size };
   },
 
-  downloadProjectZip: async (projectId: string, fallbackName = 'clipgenius_clips'): Promise<void> => {
+  downloadProjectZip: async (
+    projectId: string,
+    fallbackName = 'clipgenius_clips',
+    mode: 'captioned' | 'raw' | 'captions_only' = 'captioned'
+  ): Promise<void> => {
+    const safeProjName =
+      fallbackName.replace(/[^a-zA-Z0-9-_ ]/g, '').trim().replace(/\s+/g, '_') || 'clipgenius_export';
+
     if (isStaticBrowserMode()) {
       const project = await api.getProject(projectId);
-      const renderedClips = (project.clips || []).filter(
-        (c) => c.renderStatus === 'export_ready' || c.renderedVideoUrl
-      );
-      const targetClips = renderedClips.length > 0 ? renderedClips : (project.clips || []).slice(0, 3);
-      if (targetClips.length === 0) {
-        throw new Error('No clips available to download. Generate clips first.');
+      const clips = project.clips || [];
+      if (clips.length === 0) {
+        throw new Error('No clips available to bundle. Generate clips first.');
       }
-      for (const clip of targetClips) {
-        await api.downloadClipMp4(projectId, clip.id);
-        await api.downloadClipSubtitleFile(projectId, clip.id, 'srt', clip.title);
+
+      const entries: ZipEntryInput[] = [];
+      const safePrefix = (clip: ClipRecord, idx: number) => {
+        const safeTitle =
+          clip.title
+            .replace(/[^a-zA-Z0-9-_ ]/g, '')
+            .trim()
+            .replace(/\s+/g, '_')
+            .slice(0, 48) || `clip_${idx + 1}`;
+        return `${String(idx + 1).padStart(2, '0')}_${safeTitle}`;
+      };
+
+      if (mode === 'captions_only') {
+        for (let i = 0; i < clips.length; i++) {
+          const clip = clips[i];
+          const prefix = safePrefix(clip, i);
+          const srt = formatSrtCanonical({ project, clip });
+          if (!srt.trim()) continue;
+          entries.push(
+            { name: `${prefix}.srt`, data: srt },
+            { name: `${prefix}.vtt`, data: formatVttCanonical({ project, clip }) },
+            { name: `${prefix}.txt`, data: formatTxtCanonical({ project, clip, includeTimestamps: true }) },
+            { name: `${prefix}.json`, data: formatJsonCanonical({ project, clip }) },
+            { name: `${prefix}.ass`, data: formatAssCanonical({ project, clip }) }
+          );
+        }
+        if (entries.length === 0) {
+          throw new Error('No captions available for any clip yet. Generate or edit captions first.');
+        }
+      } else {
+        const wantCaptions = mode === 'captioned';
+        for (let i = 0; i < clips.length; i++) {
+          const clip = clips[i];
+          const prefix = safePrefix(clip, i);
+          const rendered = await renderClipVideoInBrowser({
+            project,
+            clip,
+            options: {
+              resolution: clip.lastExportConfig?.resolution || '1080p',
+              codec: 'h264',
+              fps: clip.lastExportConfig?.fps || 30,
+              embedCaptions: wantCaptions,
+              includeMusic: false,
+            },
+          });
+          entries.push({
+            name: `${prefix}${wantCaptions ? '' : '_raw'}.${rendered.extension}`,
+            data: rendered.blob,
+          });
+          if (wantCaptions) {
+            const srt = formatSrtCanonical({ project, clip });
+            if (srt.trim()) {
+              entries.push({ name: `${prefix}.srt`, data: srt });
+            }
+          }
+        }
+      }
+
+      const zipBlob = await buildZipBlob(entries);
+      const suffix =
+        mode === 'captions_only' ? 'captions_only' : mode === 'raw' ? 'raw_clips' : 'clips';
+      const zipUrl = URL.createObjectURL(zipBlob);
+      try {
+        const link = document.createElement('a');
+        link.href = zipUrl;
+        link.download = `${safeProjName}_${suffix}.zip`;
+        link.rel = 'noopener';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(zipUrl), 15_000);
       }
       return;
     }
 
-    const res = await fetch(`/api/projects/${projectId}/download-zip`, {
+    const res = await fetch(`/api/projects/${projectId}/download-zip?mode=${encodeURIComponent(mode)}`, {
       method: 'GET',
       credentials: 'include',
       cache: 'no-store',
@@ -1025,8 +1179,9 @@ export const api = {
 
     const disp = res.headers.get('content-disposition') || '';
     const match = disp.match(/filename="?([^"]+)"?/i);
-    const filename =
-      match?.[1] || `${fallbackName.replace(/[^a-zA-Z0-9-_]/g, '_') || 'clipgenius'}_clips.zip`;
+    const suffix =
+      mode === 'captions_only' ? 'captions_only' : mode === 'raw' ? 'raw_clips' : 'clips';
+    const filename = match?.[1] || `${safeProjName}_${suffix}.zip`;
 
     const objectUrl = URL.createObjectURL(blob);
     try {

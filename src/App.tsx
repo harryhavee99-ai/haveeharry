@@ -184,6 +184,26 @@ export default function App() {
     void refreshAll();
   }, [refreshAll]);
 
+  // Keep UI live when static browser rendering / export jobs emit throttled progress events
+  useEffect(() => {
+    const onStaticState = () => {
+      Promise.all([api.getProjects(), api.getExports()])
+        .then(([projList, jobs]) => {
+          if (Array.isArray(projList)) {
+            setProjects(projList.filter(Boolean).map(normalizeProject));
+          }
+          if (Array.isArray(jobs)) {
+            setExportJobs(jobs.filter(Boolean));
+          }
+        })
+        .catch(() => {
+          // ignore transient read errors during progress ticks
+        });
+    };
+    window.addEventListener('skadoosh:static-state', onStaticState);
+    return () => window.removeEventListener('skadoosh:static-state', onStaticState);
+  }, []);
+
   // Persist active workspace view across browser reloads and back/forward navigation
   useEffect(() => {
     try {
@@ -354,8 +374,11 @@ export default function App() {
           if (updated.isFullVideoCaption || nextClips.length <= 1) {
             nextTranscript = updated.customSegments;
           } else {
-            const byId = new Map(updated.customSegments.map((s) => [s.id, s]));
-            nextTranscript = (p.transcript || []).map((seg) => byId.get(seg.id) || seg);
+            const before = (p.transcript || []).filter((seg) => seg.end <= updated.startTime + 0.05);
+            const after = (p.transcript || []).filter((seg) => seg.start >= updated.endTime - 0.05);
+            nextTranscript = [...before, ...updated.customSegments, ...after].sort(
+              (a, b) => a.start - b.start
+            );
           }
         }
         return {
@@ -871,6 +894,7 @@ export default function App() {
               onRenderAllClips={handleExportBatch}
               onUpdateHookCandidate={handleUpdateHookCandidate}
               onGenerateClipFromHook={handleGenerateClipFromHook}
+              onAnalyzeClipAudioCaptions={handleAnalyzeClipAudioCaptions}
               onNavigate={setActivePage}
             />
           )}

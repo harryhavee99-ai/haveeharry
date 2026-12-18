@@ -41,6 +41,7 @@ import {
 } from './server/pipeline.ts';
 import {
   buildClipDownloadFilename,
+  buildRawClipDownloadFilename,
   ensureCaptionFontCached,
   generateAssSubtitles,
   generateJsonTranscript,
@@ -50,8 +51,10 @@ import {
   getClipSegments,
   renderChromaCaptionsMp4,
   renderClipWithFFmpeg,
+  renderRawTrimmedClipMp4,
   renderSoftSubtitledMp4,
   resolveClipMp4Path,
+  resolveClipRawMp4Path,
   streamProjectClipsZip,
 } from './server/renderer.ts';
 import { isAudioFilenameOrMime, isAudioProject, resolveMediaMimeType } from './shared/presets.ts';
@@ -1408,6 +1411,21 @@ async function createServer() {
         ? Math.max(nextStart + 2, Math.min(project.metadata?.duration ?? 99999, patch.endTime))
         : existing.endTime;
 
+    const boundsChanged =
+      Math.abs(nextStart - existing.startTime) > 0.05 ||
+      Math.abs(nextEnd - existing.endTime) > 0.05;
+
+    let nextCustomSegments = patch.customSegments ?? existing.customSegments;
+    if (boundsChanged && !Array.isArray(patch.customSegments) && Array.isArray(existing.customSegments)) {
+      nextCustomSegments = existing.customSegments
+        .filter((s) => s.end > nextStart + 0.02 && s.start < nextEnd - 0.02)
+        .map((s) => ({
+          ...s,
+          start: Number(Math.max(nextStart, s.start).toFixed(3)),
+          end: Number(Math.min(nextEnd, Math.max(nextStart + 0.12, s.end)).toFixed(3)),
+        }));
+    }
+
     const updated: ClipRecord = {
       ...existing,
       ...patch,
@@ -1416,9 +1434,27 @@ async function createServer() {
       startTime: Number(nextStart.toFixed(2)),
       endTime: Number(nextEnd.toFixed(2)),
       duration: Number((nextEnd - nextStart).toFixed(2)),
+      customSegments: nextCustomSegments,
+      openingDialogue:
+        nextCustomSegments && nextCustomSegments.length > 0
+          ? nextCustomSegments[0].text
+          : existing.openingDialogue,
+      endingDialogue:
+        nextCustomSegments && nextCustomSegments.length > 0
+          ? nextCustomSegments[nextCustomSegments.length - 1].text
+          : existing.endingDialogue,
       editingStatus: 'edited',
       updatedAt: new Date().toISOString(),
     };
+
+    if (boundsChanged) {
+      try {
+        const rawPath = resolveClipRawMp4Path(project, updated);
+        if (fs.existsSync(rawPath)) fs.rmSync(rawPath, { force: true });
+      } catch {
+        // non-fatal cache cleanup
+      }
+    }
 
     // Refresh thumbnail if trim start shifted significantly
     if (Math.abs(updated.startTime - existing.startTime) > 1.5 && project.sourcePath) {
@@ -1432,12 +1468,13 @@ async function createServer() {
     }
 
     project.clips[idx] = updated;
-    if (Array.isArray(patch.customSegments) && patch.customSegments.length > 0) {
+    if (Array.isArray(nextCustomSegments) && nextCustomSegments.length > 0) {
       if (updated.isFullVideoCaption || project.clips.length <= 1) {
-        project.transcript = patch.customSegments;
+        project.transcript = nextCustomSegments;
       } else {
-        const byId = new Map(patch.customSegments.map((s) => [s.id, s]));
-        project.transcript = (project.transcript || []).map((seg) => byId.get(seg.id) || seg);
+        const before = (project.transcript || []).filter((seg) => seg.end <= updated.startTime + 0.05);
+        const after = (project.transcript || []).filter((seg) => seg.start >= updated.endTime - 0.05);
+        project.transcript = [...before, ...nextCustomSegments, ...after].sort((a, b) => a.start - b.start);
       }
     }
     store.upsertProject(project);
@@ -2321,6 +2358,53 @@ async function createServer() {
     readStream.pipe(res);
   });
 
+  // Download Raw Trimmed MP4 clip (without burned-in captions or overlays)
+  app.get('/api/projects/:id/clips/:clipId/download-raw', async (req, res) => {
+    const project = store.getProject(req.params.id);
+    const clip = project?.clips.find((c) => c.id === req.params.clipId);
+    if (!project || !clip) return res.status(404).json({ error: 'Clip not found.' });
+
+    try {
+      const { filePath, fileSize } = await renderRawTrimmedClipMp4({ project, clip });
+      const downloadFilename = buildRawClipDownloadFilename(clip);
+      res.status(200);
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Content-Disposition', `attachment; filename="${downloadFilename}"`);
+      res.setHeader('Content-Length', String(fileSize));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store');
+
+      const readStream = fs.createReadStream(filePath);
+      res.on('close', () => {
+        if (!readStream.destroyed) readStream.destroy();
+      });
+      readStream.on('error', (err) => {
+        logBackendError({
+          projectId: project.id,
+          stage: 'raw_clip_download_stream',
+          httpStatus: 500,
+          route: 'GET /api/projects/:id/clips/:clipId/download-raw',
+          error: err,
+        });
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Failed to stream raw trimmed MP4 file.' });
+        } else {
+          res.end();
+        }
+      });
+      readStream.pipe(res);
+    } catch (err) {
+      const safeErr = logBackendError({
+        projectId: project.id,
+        stage: 'raw_clip_render',
+        httpStatus: 500,
+        route: 'GET /api/projects/:id/clips/:clipId/download-raw',
+        error: err,
+      });
+      res.status(500).json({ error: safeErr });
+    }
+  });
+
   // Queue real FFmpeg render for a single clip
   app.post('/api/projects/:id/clips/:clipId/export', (req, res) => {
     const project = store.getProject(req.params.id);
@@ -2430,30 +2514,46 @@ async function createServer() {
     res.json(job);
   });
 
-  // Download all verified, rendered MP4 clips for a project as a real ZIP bundle
+  // Download all project clips (captioned or raw) or captions-only files as a real ZIP bundle
   app.get('/api/projects/:id/download-zip', async (req, res) => {
     const project = store.getProject(req.params.id);
     if (!project) return res.status(404).json({ error: 'Project not found.' });
 
-    const verifiedCount = project.clips.filter((c) => {
-      const p = resolveClipMp4Path(project, c);
-      return Boolean(p && fs.existsSync(p) && fs.statSync(p).size > 0);
-    }).length;
+    const rawMode = typeof req.query.mode === 'string' ? req.query.mode : 'captioned';
+    const mode: 'captioned' | 'raw' | 'captions_only' =
+      rawMode === 'raw' || rawMode === 'captions_only' ? rawMode : 'captioned';
 
-    if (verifiedCount === 0) {
-      return res.status(409).json({ error: 'No verified MP4 clips are ready yet. Render clips first before downloading ZIP.' });
+    if (mode === 'captioned') {
+      const verifiedCount = project.clips.filter((c) => {
+        const p = resolveClipMp4Path(project, c);
+        return Boolean(p && fs.existsSync(p) && fs.statSync(p).size > 0);
+      }).length;
+      if (verifiedCount === 0) {
+        return res.status(409).json({
+          error: 'No verified captioned MP4 clips are ready yet. Render clips first or export Raw/Captions ZIP.',
+        });
+      }
+    } else if (mode === 'captions_only') {
+      const hasCaptions = project.clips.some((c) => generateSrtSubtitles(project, c).trim().length > 0);
+      if (!hasCaptions) {
+        return res.status(409).json({ error: 'No captions generated for any clip yet.' });
+      }
+    } else if (project.clips.length === 0) {
+      return res.status(409).json({ error: 'No clips available to bundle.' });
     }
 
     const safeProjName =
       project.name.replace(/[^a-zA-Z0-9-_ ]/g, '').trim().replace(/\s+/g, '_') || 'clipgenius_export';
+    const suffix =
+      mode === 'captions_only' ? 'captions_only' : mode === 'raw' ? 'raw_clips' : 'clips';
     res.status(200);
     res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', `attachment; filename="${safeProjName}_clips.zip"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${safeProjName}_${suffix}.zip"`);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'no-store');
 
     try {
-      await streamProjectClipsZip(project, res);
+      await streamProjectClipsZip(project, res, mode);
     } catch (err) {
       if (!res.headersSent) {
         res.status(500).json({ error: err instanceof Error ? err.message : 'ZIP creation failed.' });

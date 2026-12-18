@@ -320,6 +320,7 @@ export interface ClipRecord {
   renderError?: string;
   thumbnailUrl: string;
   renderedVideoUrl?: string;
+  renderedMimeType?: string;
   storageObjectPath?: string;
   mp4Filename?: string;
   renderedFileSize?: number;
@@ -441,6 +442,7 @@ export interface ExportJob {
   progress: number;
   options: ExportOptions;
   outputUrl?: string;
+  mimeType?: string;
   storageObjectPath?: string;
   mp4Filename?: string;
   fileSize?: number;

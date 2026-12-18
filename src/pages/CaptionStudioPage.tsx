@@ -46,7 +46,7 @@ import {
 } from '../../shared/presets.ts';
 import { rebuildSegmentWordsWeighted } from '../../shared/captionSync.ts';
 import { ClipPreviewPlayer } from '../components/ClipPreviewPlayer.tsx';
-import { api } from '../lib/api.ts';
+import { api, isStaticBrowserMode } from '../lib/api.ts';
 import { formatBytes, formatTimecode, isRtlText } from '../lib/format.ts';
 
 interface CaptionStudioPageProps {
@@ -260,6 +260,7 @@ export function CaptionStudioPage({
   const [importingTranscript, setImportingTranscript] = useState(false);
   const [renderingMp4, setRenderingMp4] = useState(false);
   const [downloadingMp4, setDownloadingMp4] = useState(false);
+  const [downloadingRawClip, setDownloadingRawClip] = useState(false);
   const [downloadRenderProgress, setDownloadRenderProgress] = useState<number | null>(null);
   const [downloadingSoftSub, setDownloadingSoftSub] = useState(false);
   const [downloadingChroma, setDownloadingChroma] = useState(false);
@@ -267,6 +268,8 @@ export function CaptionStudioPage({
   const [chromaColor, setChromaColor] = useState<'#00FF00' | '#00B140' | '#0047AB' | '#000000'>('#00FF00');
   const [chromaIncludeAudio, setChromaIncludeAudio] = useState(true);
   const [chromaPreviewEnabled, setChromaPreviewEnabled] = useState(false);
+  const [trimStartSec, setTrimStartSec] = useState<number>(sourceClip?.startTime ?? 0);
+  const [trimEndSec, setTrimEndSec] = useState<number>(sourceClip?.endTime ?? 30);
   const [framingOverride, setFramingOverride] = useState<{
     aspectRatio: AspectRatio;
     backgroundBlur: boolean;
@@ -295,12 +298,16 @@ export function CaptionStudioPage({
     if (isClipSwitch) {
       setStyle({ ...sourceClip.captionStyle });
       setEditedSegments(sourceClip.customSegments ?? null);
+      setTrimStartSec(sourceClip.startTime);
+      setTrimEndSec(sourceClip.endTime);
       setFramingOverride(null);
       setNewSegStartSec(0);
       setNewSegEndSec(Math.min(2.2, Math.max(0.5, sourceClip.duration)));
     } else if (!hasLocalUnsavedEdits) {
       setStyle({ ...sourceClip.captionStyle });
       setEditedSegments(sourceClip.customSegments ?? null);
+      setTrimStartSec(sourceClip.startTime);
+      setTrimEndSec(sourceClip.endTime);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceClip?.id, sourceClip?.updatedAt]);
@@ -333,8 +340,11 @@ export function CaptionStudioPage({
     const segDiff =
       editedSegments !== null &&
       JSON.stringify(editedSegments) !== JSON.stringify(sourceClip.customSegments ?? null);
-    return styleDiff || segDiff || framingOverride !== null;
-  }, [style, sourceClip, editedSegments, framingOverride]);
+    const trimDiff =
+      Math.abs(trimStartSec - sourceClip.startTime) > 0.05 ||
+      Math.abs(trimEndSec - sourceClip.endTime) > 0.05;
+    return styleDiff || segDiff || trimDiff || framingOverride !== null;
+  }, [style, sourceClip, editedSegments, trimStartSec, trimEndSec, framingOverride]);
 
   const handleTranscriptFileRead = async (file: File) => {
     try {
@@ -530,8 +540,14 @@ export function CaptionStudioPage({
     );
   }
 
+  const maxMediaDur = Math.max(2, project.metadata?.duration ?? Math.max(sourceClip.endTime, 60));
+  const safeTrimStart = Math.max(0, Math.min(maxMediaDur - 2, trimStartSec));
+  const safeTrimEnd = Math.max(safeTrimStart + 2, Math.min(maxMediaDur, trimEndSec));
   const previewClip: ClipRecord = {
     ...sourceClip,
+    startTime: Number(safeTrimStart.toFixed(2)),
+    endTime: Number(safeTrimEnd.toFixed(2)),
+    duration: Number((safeTrimEnd - safeTrimStart).toFixed(2)),
     captionStyle: style,
     customSegments: editedSegments ?? sourceClip.customSegments,
     ...(framingOverride
@@ -834,12 +850,27 @@ export function CaptionStudioPage({
     try {
       await onSaveClip(project.id, previewClip);
       await api.downloadClipSoftSubMp4(project.id, sourceClip.id, sourceClip.title);
-      setFeedback('Downloaded lossless bit-exact MP4 with embedded selectable captions (0% video re-encode).');
+      setFeedback('Downloaded original video with embedded selectable captions.');
       setTimeout(() => setFeedback(null), 3200);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Lossless soft-sub MP4 download failed.');
+      setErrorMsg(err instanceof Error ? err.message : 'Lossless soft-sub download failed.');
     } finally {
       setDownloadingSoftSub(false);
+    }
+  };
+
+  const handleDownloadRawClip = async () => {
+    setErrorMsg(null);
+    setDownloadingRawClip(true);
+    try {
+      await onSaveClip(project.id, previewClip);
+      const res = await api.downloadClipRawClip(project.id, sourceClip.id, sourceClip.title);
+      setFeedback(`Downloaded Raw Trimmed Clip (${res.filename}, ${formatBytes(res.fileSize)}) without captions.`);
+      setTimeout(() => setFeedback(null), 3200);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Raw trimmed clip download failed.');
+    } finally {
+      setDownloadingRawClip(false);
     }
   };
 
@@ -890,7 +921,7 @@ export function CaptionStudioPage({
           <button
             onClick={() => void handleAnalyzeClipAudioAndGenerateCaptions()}
             disabled={analyzingClipAudio}
-            title="Extract this clip's audio track, run high-end AI speech analysis in the selected language (Hinglish / Roman Urdu / Urdu / English) & generate frame-locked captions"
+            title="Re-transcribe ONLY this clip's audio window ([startTime, endTime]) without resetting sibling clips"
             className="studio-btn-primary inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg text-xs font-semibold text-white whitespace-nowrap"
           >
             {analyzingClipAudio ? (
@@ -898,7 +929,7 @@ export function CaptionStudioPage({
             ) : (
               <Sparkles className="w-3.5 h-3.5 text-[#FEF3C7]" />
             )}
-            {analyzingClipAudio ? 'Analyzing Clip Audio...' : 'Analyze Clip Audio & Generate Captions'}
+            {analyzingClipAudio ? 'Re-Transcribing Clip...' : 'Re-Transcribe This Clip'}
           </button>
 
           <button
@@ -1169,6 +1200,49 @@ export function CaptionStudioPage({
                 {chromaPreviewEnabled ? 'Exit Green Screen Preview' : 'Preview on Green Screen'}
               </button>
             </div>
+            {!isFullOriginal && (
+              <div className="mt-3 w-full pt-2.5 border-t border-[#D4AF37]/12 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="text-zinc-400 font-medium">
+                  Clip Trim Range ({formatTimecode(safeTrimStart)} – {formatTimecode(safeTrimEnd)})
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <label className="inline-flex items-center gap-1 text-zinc-400">
+                    In
+                    <input
+                      type="number"
+                      step="0.5"
+                      min={0}
+                      max={Math.max(0, safeTrimEnd - 2)}
+                      value={safeTrimStart}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val)) {
+                          setTrimStartSec(Math.max(0, Math.min(safeTrimEnd - 2, val)));
+                        }
+                      }}
+                      className="w-16 h-7 px-1.5 rounded bg-[#0C1510] border border-[#D4AF37]/25 font-mono text-[11px] text-[#F5C451] text-right tabular-nums"
+                    />
+                  </label>
+                  <label className="inline-flex items-center gap-1 text-zinc-400">
+                    Out
+                    <input
+                      type="number"
+                      step="0.5"
+                      min={safeTrimStart + 2}
+                      max={maxMediaDur}
+                      value={safeTrimEnd}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val)) {
+                          setTrimEndSec(Math.min(maxMediaDur, Math.max(safeTrimStart + 2, val)));
+                        }
+                      }}
+                      className="w-16 h-7 px-1.5 rounded bg-[#0C1510] border border-[#D4AF37]/25 font-mono text-[11px] text-emerald-300 text-right tabular-nums"
+                    />
+                  </label>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Direct Same-Quality Download & Chroma Green Screen Captions Export Panel */}
@@ -1180,10 +1254,12 @@ export function CaptionStudioPage({
                 </h2>
                 <p className="text-[11px] text-zinc-400">
                   {hasUnrenderedChanges
-                    ? 'Caption changes detected — clicking Download will automatically render your exact live preview captions into the MP4.'
-                    : isFullOriginal
-                      ? 'Exact original resolution, FPS & audio — 1:1 preview-matched captions.'
-                      : 'Burns your exact live preview captions, font & positions into a verified MP4.'}
+                    ? 'Caption or trim edits detected — clicking Download will render your latest preview state.'
+                    : isStaticBrowserMode()
+                      ? 'Browser Canvas + MediaRecorder export (honest .webm / .mp4 container).'
+                      : isFullOriginal
+                        ? 'Exact original resolution, FPS & audio — 1:1 preview-matched captions.'
+                        : 'Burns your exact live preview captions, font & positions into a verified MP4.'}
                 </p>
               </div>
             </div>
@@ -1193,7 +1269,7 @@ export function CaptionStudioPage({
                 <div className="flex items-center justify-between text-xs">
                   <span className="inline-flex items-center gap-1.5 text-[#F5C451] font-medium truncate">
                     <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                    {latestJob?.stageDetail || sourceClip.renderStageDetail || 'Rendering 1:1 captioned MP4...'}
+                    {latestJob?.stageDetail || sourceClip.renderStageDetail || 'Rendering 1:1 captioned clip...'}
                   </span>
                   <span className="font-mono text-white tabular-nums">{latestJob?.progress ?? 12}%</span>
                 </div>
@@ -1220,13 +1296,20 @@ export function CaptionStudioPage({
                 {downloadingMp4
                   ? downloadRenderProgress !== null && downloadRenderProgress < 100
                     ? `Rendering Exact 1:1 Preview Captions (${downloadRenderProgress}%)...`
-                    : 'Downloading Captioned MP4...'
-                  : hasUnrenderedChanges
-                    ? 'Render & Download 1:1 Captioned MP4'
-                    : `Download Captioned MP4 (${sourceClip.renderedResolution || 'Original'}${sourceClip.renderedFileSize ? ` · ${formatBytes(sourceClip.renderedFileSize)}` : ''})`}
+                    : 'Downloading Captioned Clip...'
+                  : (() => {
+                      const extTag =
+                        (sourceClip.renderedMimeType || '').toLowerCase().includes('webm') ||
+                        (sourceClip.renderedVideoUrl || '').toLowerCase().includes('.webm')
+                          ? 'WebM'
+                          : 'MP4';
+                      return hasUnrenderedChanges
+                        ? `Render & Download 1:1 Captioned ${isStaticBrowserMode() ? 'Clip' : extTag}`
+                        : `Download Captioned ${extTag} (${sourceClip.renderedResolution || 'Original'}${sourceClip.renderedFileSize ? ` · ${formatBytes(sourceClip.renderedFileSize)}` : ''})`;
+                    })()}
               </button>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 <button
                   onClick={() => void handleSaveAndRenderSameQuality()}
                   disabled={isRenderingNow || downloadingMp4}
@@ -1238,10 +1321,25 @@ export function CaptionStudioPage({
                     <Sparkles className="w-3.5 h-3.5 text-[#FEF3C7]" />
                   )}
                   {isRenderingNow
-                    ? 'Rendering MP4...'
+                    ? 'Rendering...'
                     : isMp4Ready
-                      ? 'Save & Re-Render MP4'
-                      : 'Render Burned-In MP4'}
+                      ? 'Save & Re-Render'
+                      : 'Render Captioned'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadRawClip()}
+                  disabled={downloadingRawClip || isRenderingNow}
+                  title="Download clean trimmed clip without burned captions"
+                  className="h-9 px-3 rounded-lg bg-[#0E1913] hover:bg-[#14241B] border border-[#D4AF37]/30 text-xs font-medium text-[#FEF3C7] inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+                >
+                  {downloadingRawClip ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Film className="w-3.5 h-3.5 text-[#F5C451]" />
+                  )}
+                  {downloadingRawClip ? 'Trimming...' : 'Raw Clip (No Captions)'}
                 </button>
 
                 <button
@@ -1254,7 +1352,7 @@ export function CaptionStudioPage({
                   ) : (
                     <ShieldCheck className="w-3.5 h-3.5 text-[#10B981]" />
                   )}
-                  {downloadingSoftSub ? 'Packaging...' : 'Lossless Soft-Sub MP4'}
+                  {downloadingSoftSub ? 'Packaging...' : 'Soft-Sub Clip'}
                 </button>
               </div>
             </div>

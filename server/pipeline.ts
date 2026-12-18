@@ -1251,6 +1251,10 @@ export async function analyzeClipAudioAndGenerateCaptions(
   if (isFullVideo || project.transcript.length === 0) {
     project.transcript = aligned;
     project.silences = absSilences;
+  } else if (aligned.length > 0) {
+    const before = project.transcript.filter((seg) => seg.end <= clip.startTime + 0.05);
+    const after = project.transcript.filter((seg) => seg.start >= clip.endTime - 0.05);
+    project.transcript = [...before, ...aligned, ...after].sort((a, b) => a.start - b.start);
   }
 
   store.upsertProject(project);
